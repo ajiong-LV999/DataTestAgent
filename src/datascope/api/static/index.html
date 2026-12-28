@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DataScope-MAS | 大数据全链路多智能体排障控制台</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131a2e;
+      --panel-alt: #1a233d;
+      --border: #263356;
+      --text: #e6edf7;
+      --muted: #8fa3c7;
+      --accent: #4f8cff;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --purple: #a855f7;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 24px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand h1 { font-size: 18px; font-weight: 700; letter-spacing: 0.3px; }
+    .badge {
+      font-size: 12px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(79, 140, 255, 0.16);
+      color: #8ab4ff;
+      border: 1px solid rgba(79, 140, 255, 0.35);
+    }
+    .badge.ok { background: rgba(34, 197, 94, 0.14); color: #6ee7b7; border-color: rgba(34, 197, 94, 0.35); }
+    .badge.err { background: rgba(239, 68, 68, 0.15); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+    .badge.warn { background: rgba(245, 158, 11, 0.15); color: #fcd34d; border-color: rgba(245, 158, 11, 0.35); }
+    .header-meta { display: flex; gap: 10px; align-items: center; font-size: 13px; color: var(--muted); }
+    .layout {
+      display: grid;
+      grid-template-columns: 330px 1fr;
+      flex: 1;
+      min-height: 0;
+    }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 16px;
+      overflow-y: auto;
+    }
+    aside h2 { font-size: 13px; text-transform: uppercase; color: var(--muted); margin-bottom: 10px; letter-spacing: 0.8px; }
+    .scenario-list { display: flex; flex-direction: column; gap: 8px; }
+    .scenario-btn {
+      text-align: left;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 10px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .scenario-btn:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .scenario-btn.active { border-color: var(--accent); background: rgba(79, 140, 255, 0.16); }
+    .scenario-btn .s-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+    .scenario-btn .s-id { font-size: 11px; font-weight: 700; color: #93c5fd; }
+    .scenario-btn .s-layer { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: rgba(168, 85, 247, 0.18); color: #d8b4fe; }
+    .scenario-btn .s-name { font-size: 13px; font-weight: 600; }
+    main { padding: 20px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
+    .tabs { display: flex; gap: 8px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+    .tab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 8px 16px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .tab-btn.active { background: var(--panel-alt); color: var(--text); border-color: var(--border); }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+    }
+    .card h3 { font-size: 15px; margin-bottom: 12px; color: #dbeafe; }
+    .query-bar { display: flex; gap: 10px; }
+    .query-bar input {
+      flex: 1;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 12px 14px;
+      border-radius: 8px;
+      font-size: 14px;
+    }
+    .query-bar input:focus { outline: none; border-color: var(--accent); }
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      padding: 10px 18px;
+      border-radius: 8px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    .btn-primary:hover { filter: brightness(1.08); }
+    .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-secondary {
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 9px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .trace-list { display: flex; flex-direction: column; gap: 8px; max-height: 290px; overflow-y: auto; }
+    .trace-item {
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      background: var(--panel-alt);
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      border-left: 3px solid var(--accent);
+    }
+    .trace-item.tool_call { border-left-color: var(--ok); }
+    .trace-item.decision { border-left-color: var(--warn); }
+    .trace-node { font-weight: 700; color: #93c5fd; min-width: 150px; font-family: monospace; font-size: 12px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 14px; }
+    .kpi { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+    .kpi .k-label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .kpi .k-val { font-size: 16px; font-weight: 700; word-break: break-all; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); font-weight: 600; background: rgba(255,255,255,0.02); }
+    .sop-list { padding-left: 18px; line-height: 1.75; font-size: 13px; color: #cbd5e1; }
+    .hidden { display: none; }
+    .lineage-layers { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; }
+    .layer-col { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+    .layer-col h4 { font-size: 12px; color: #93c5fd; margin-bottom: 8px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+    .node-chip { background: var(--bg); border: 1px solid var(--border); padding: 7px 8px; border-radius: 6px; margin-bottom: 6px; font-size: 12px; }
+    .node-chip small { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>DataScope-MAS</h1>
+      <span class="badge">LangGraph 多智能体大数据全链路排障平台</span>
+    </div>
+    <div class="header-meta">
+      <span id="status-scenario" class="badge ok">环境: HEALTHY</span>
+      <span id="status-clock">模拟时间: --</span>
+      <span id="status-llm" class="badge">LLM: mock</span>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside>
+      <h2>混沌故障注入实验室 (11+1场景)</h2>
+      <p style="font-size:12px; color:var(--muted); margin-bottom:12px;">
+        点击任意故障场景一键注入 6 层模拟平台，并自动填充测试排查问题：
+      </p>
+      <div id="scenario-list" class="scenario-list"></div>
+    </aside>
+
+    <main>
+      <div class="tabs">
+        <button class="tab-btn active" onclick="switchTab('rca', this)">交互式智能排障 (SSE实时流)</button>
+        <button class="tab-btn" onclick="switchTab('patrol', this)">每日定时巡检与告警收敛</button>
+        <button class="tab-btn" onclick="switchTab('lineage', this)">6 层数据血缘图谱 (DAG)</button>
+      </div>
+
+      <!-- TAB 1: Interactive RCA -->
+      <section id="tab-rca">
+        <div class="card">
+          <h3>自然语言数据排障入口</h3>
+          <div class="query-bar">
+            <input id="query-input" type="text" value="流量分析今天14点的数据断了，请帮我排查" placeholder="例如：流量分析今天14点的数据断了，请帮我排查" />
+            <button id="diagnose-btn" class="btn-primary" onclick="runDiagnoseStream()">开始智能排查</button>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <h3>多智能体协作执行轨迹 (Real-Time LangGraph Trace)</h3>
+          <div id="trace-box" class="trace-list">
+            <div style="color:var(--muted); font-size:13px;">点击“开始智能排查”查看 Supervisor、领域专家 Agent、RAG 与校验者的实时协同轨迹...</div>
+          </div>
+        </div>
+
+        <div id="report-card" class="card hidden" style="margin-top:16px;"></div>
+      </section>
+
+      <!-- TAB 2: Daily Patrol -->
+      <section id="tab-patrol" class="hidden">
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <div>
+              <h3 style="margin-bottom:4px;">两阶段每日巡检引擎 (Stage 1 零LLM基线检测 + Stage 2 血缘告警收敛)</h3>
+              <p style="font-size:12px; color:var(--muted);">一键对全部 5 个顶层特性、8 张 Web 天/小时表执行全量健康扫描与自动共因收敛</p>
+            </div>
+            <button id="patrol-btn" class="btn-primary" onclick="runPatrol()">立即触发每日巡检</button>
+          </div>
+          <div id="patrol-output" style="color:var(--muted); font-size:13px;">尚未执行巡检。你可以先在左侧注入 SC08(共享表故障) 或 SC11(复合故障)，再点击巡检观察告警收敛效果！</div>
+        </div>
+      </section>
+
+      <!-- TAB 3: Lineage DAG -->
+      <section id="tab-lineage" class="hidden">
+        <div class="card">
+          <h3>6 层数据血缘与 N:M 共享表依赖拓扑</h3>
+          <p style="font-size:12px; color:var(--muted); margin-bottom:14px;">
+            公共表 <code>cd_pa_flow_agg</code> 被 F1/F2/F5 共享；<code>cd_pa_kpi_agg</code> 被 F2/F3 共享；系统据此实现共因定界、二分剪枝与影响面评估。
+          </p>
+          <div id="lineage-grid" class="lineage-layers"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    let activeScenario = "HEALTHY";
+
+    function switchTab(tab, btn) {
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      ["rca", "patrol", "lineage"].forEach(id => {
+        document.getElementById("tab-" + id).classList.toggle("hidden", id !== tab);
+      });
+    }
+
+    async function refreshStatus() {
+      const res = await fetch("/api/status");
+      const data = await res.json();
+      activeScenario = data.simulator.active_scenario;
+      const scBadge = document.getElementById("status-scenario");
+      scBadge.textContent = "当前环境: " + activeScenario;
+      scBadge.className = "badge " + (activeScenario === "HEALTHY" ? "ok" : "err");
+      document.getElementById("status-clock").textContent = "模拟时间: " + data.simulator.current_hour;
+      document.getElementById("status-llm").textContent = "LLM: " + data.llm_mode + " (" + data.llm_model + ")";
+      document.querySelectorAll(".scenario-btn").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.id === activeScenario);
+      });
+    }
+
+    async function loadScenarios() {
+      const res = await fetch("/api/scenarios");
+      const list = await res.json();
+      const box = document.getElementById("scenario-list");
+      box.innerHTML = "";
+      for (const s of list) {
+        const btn = document.createElement("button");
+        btn.className = "scenario-btn";
+        btn.dataset.id = s.id;
+        btn.innerHTML = `
+          <div class="s-top">
+            <span class="s-id">${s.id}</span>
+            <span class="s-layer">${s.layer}</span>
+          </div>
+          <div class="s-name">${s.name}</div>
+        `;
+        btn.onclick = () => injectScenario(s.id, s.sample_query);
+        box.appendChild(btn);
+      }
+      await refreshStatus();
+    }
+
+    async function injectScenario(id, sampleQuery) {
+      await fetch("/api/simulator/inject", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({scenario_id: id})
+      });
+      document.getElementById("query-input").value = sampleQuery;
+      await refreshStatus();
+    }
+
+    async function loadLineage() {
+      const res = await fetch("/api/lineage");
+      const data = await res.json();
+      const layers = [
+        ["L1_NMS", "L1 网管侧"],
+        ["L2_RAW_SIG", "L2 原始.SIG"],
+        ["L3_COLLECTOR", "L3 采集容器"],
+        ["L4_PARSER_HADOOP", "L4 解析/Hadoop"],
+        ["L5_SPARK_CARBON", "L5 Spark/Carbon"],
+        ["L6_FEATURE_SERVING", "L6 特性与Web表"]
+      ];
+      const grid = document.getElementById("lineage-grid");
+      grid.innerHTML = "";
+      for (const [lid, title] of layers) {
+        const col = document.createElement("div");
+        col.className = "layer-col";
+        const nodes = data.nodes.filter(n => n.layer === lid && n.kind !== "web_table");
+        let html = `<h4>${title}</h4>`;
+        for (const n of nodes) {
+          const outEdges = data.edges.filter(e => e.source === n.id).map(e => e.target);
+          html += `<div class="node-chip"><strong>${n.id}</strong><small>${n.name}</small><small>→ ${outEdges.join(", ") || "终端展示"}</small></div>`;
+        }
+        col.innerHTML = html;
+        grid.appendChild(col);
+      }
+    }
+
+    async function runDiagnoseStream() {
+      const query = document.getElementById("query-input").value.trim();
+      if (!query) return;
+      const btn = document.getElementById("diagnose-btn");
+      btn.disabled = true;
+      const traceBox = document.getElementById("trace-box");
+      traceBox.innerHTML = "";
+      const reportCard = document.getElementById("report-card");
+      reportCard.classList.add("hidden");
+
+      try {
+        const res = await fetch("/api/diagnose/stream", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({query})
+        });
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+
+        while (true) {
+          const {done, value} = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, {stream: true});
+          const frames = buf.split("\n\n");
+          buf = frames.pop();
+
+          for (const frame of frames) {
+            const lines = frame.split("\n");
+            let evType = "message";
+            let dataStr = "";
+            for (const ln of lines) {
+              if (ln.startsWith("event:")) evType = ln.slice(6).trim();
+              if (ln.startsWith("data:")) dataStr += ln.slice(5).trim();
+            }
+            if (!dataStr) continue;
+            const payload = JSON.parse(dataStr);
+            if (evType === "trace") {
+              const div = document.createElement("div");
+              div.className = "trace-item " + payload.event_type;
+              div.innerHTML = `
+                <span class="trace-node">[#${payload.step}] ${payload.node}</span>
+                <span>${payload.message} <small style="color:var(--muted)">(${payload.latency_ms}ms)</small></span>
+              `;
+              traceBox.appendChild(div);
+              traceBox.scrollTop = traceBox.scrollHeight;
+            } else if (evType === "report") {
+              renderReport(payload);
+            }
+          }
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function renderReport(r) {
+      const card = document.getElementById("report-card");
+      card.classList.remove("hidden");
+      if (r.status === "healthy") {
+        card.innerHTML = `
+          <h3>排障结论：目标数据健康正常 <span class="badge ok">${r.incident_id}</span></h3>
+          <p style="font-size:14px; line-height:1.7;">${r.summary}</p>
+        `;
+        return;
+      }
+      if (r.status === "needs_clarification") {
+        card.innerHTML = `<h3>需要补充排查信息</h3><p style="font-size:14px;">${r.clarification_question}</p>`;
+        return;
+      }
+      const evRows = r.evidence_chain.map(e => `
+        <tr>
+          <td><code>${e.evidence_id}</code></td>
+          <td>${e.layer}</td>
+          <td><code>${e.component}</code></td>
+          <td><span class="badge ${e.status === 'normal' ? 'ok' : 'err'}">${e.status}</span></td>
+          <td>${e.summary}</td>
+        </tr>
+      `).join("");
+      const sopSteps = (r.remediation_steps || []).map(s => `<li>${s}</li>`).join("");
+      card.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+          <h3 style="margin:0;">根因定位报告 (${r.incident_id})</h3>
+          <div>
+            <span class="badge ${r.first_fail_boundary_verified ? 'ok' : 'warn'}">首错边界: ${r.first_fail_boundary_verified ? '已闭合 ✓' : '待复核'}</span>
+            <span class="badge">策略: ${r.strategy_used}</span>
+            <span class="badge">剪枝率: ${r.metrics.hop_reduction_pct}%</span>
+          </div>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi"><div class="k-label">根因层级</div><div class="k-val" style="color:#fca5a5;">${r.root_cause_layer}</div></div>
+          <div class="kpi"><div class="k-label">根因组件</div><div class="k-val">${r.root_cause_component}</div></div>
+          <div class="kpi"><div class="k-label">故障类型</div><div class="k-val">${r.fault_type}</div></div>
+          <div class="kpi"><div class="k-label">责任团队</div><div class="k-val">${r.owner_team}</div></div>
+        </div>
+        <p style="font-size:14px; line-height:1.7; margin-bottom:10px;">${r.summary}</p>
+        <p style="font-size:13px; color:#93c5fd; margin-bottom:14px;"><strong>首错边界证明：</strong>${r.boundary_explanation}</p>
+        <p style="font-size:13px; margin-bottom:14px;">
+          <strong>影响面 (Blast Radius)：</strong>
+          ${r.impact_scope.is_public_component_issue ? '<span class="badge err">公共组件故障</span>' : '<span class="badge warn">单特性隔离故障</span>'}
+          受影响特性: <code>${(r.impact_scope.affected_features || []).join(", ") || "无"}</code> |
+          剪枝跳过层: <code>${(r.layers_pruned || []).join(", ") || "无"}</code>
+        </p>
+        <h4 style="font-size:13px; color:var(--muted); margin:12px 0 8px;">工具实证证据链</h4>
+        <table>
+          <thead><tr><th>ID</th><th>层级</th><th>组件</th><th>状态</th><th>摘要</th></tr></thead>
+          <tbody>${evRows}</tbody>
+        </table>
+        <h4 style="font-size:13px; color:var(--muted); margin:14px 0 8px;">SOP 修复建议 ${r.matched_sops.length ? '(' + r.matched_sops[0].case_id + ')' : ''}</h4>
+        <ol class="sop-list">${sopSteps}</ol>
+        <div style="margin-top:12px; font-size:12px; color:var(--muted);">
+          耗时: ${r.metrics.total_latency_ms}ms | 工具调用: ${r.metrics.tool_calls_count}次 | LLM调用: ${r.metrics.llm_calls_count}次 | Trace: ${r.trace_id}
+        </div>
+      `;
+    }
+
+    async function runPatrol() {
+      const btn = document.getElementById("patrol-btn");
+      btn.disabled = true;
+      const out = document.getElementById("patrol-output");
+      out.innerHTML = "正在执行 Stage 1 全量表基线扫描与 Stage 2 血缘告警收敛...";
+      try {
+        const res = await fetch("/api/patrol/run", {method: "POST"});
+        const p = await res.json();
+        const rows = p.table_checks.map(t => `
+          <tr>
+            <td>${t.feature_id}</td>
+            <td><code>${t.table_name}</code></td>
+            <td>${t.partition_key}</td>
+            <td>${t.row_count}</td>
+            <td>${Math.round(t.baseline_mean)}</td>
+            <td>${t.active_sites}/${t.expected_sites}</td>
+            <td><span class="badge ${t.status === 'healthy' ? 'ok' : 'err'}">${t.status}</span></td>
+            <td>${t.anomaly_reasons.join("; ") || "-"}</td>
+          </tr>
+        `).join("");
+
+        const clusters = p.clusters.map(c => `
+          <div class="card" style="margin-top:10px; background:var(--panel-alt);">
+            <strong>${c.cluster_id}</strong> | 公共祖先: <code>${c.common_ancestor_id}</code> |
+            收敛异常表 (${c.tables.length}张): <code>${c.tables.join(", ")}</code>
+            <div style="margin-top:6px; font-size:13px;">
+              根因结论: <span class="badge err">${c.rca_report.root_cause_layer} / ${c.rca_report.root_cause_component}</span>
+              故障类型: <code>${c.rca_report.fault_type}</code> | 责任团队: ${c.rca_report.owner_team}
+            </div>
+          </div>
+        `).join("");
+
+        out.innerHTML = `
+          <div class="kpi-grid" style="margin-top:12px;">
+            <div class="kpi"><div class="k-label">巡检表总数</div><div class="k-val">${p.total_tables_checked}</div></div>
+            <div class="kpi"><div class="k-label">异常表数 (原始告警)</div><div class="k-val" style="color:${p.raw_alerts_count ? '#fca5a5' : '#6ee7b7'}">${p.raw_alerts_count}</div></div>
+            <div class="kpi"><div class="k-label">收敛后独立根因数</div><div class="k-val">${p.converged_incidents_count}</div></div>
+            <div class="kpi"><div class="k-label">告警收敛率 / Stage1 LLM</div><div class="k-val">${(p.alert_convergence_ratio * 100).toFixed(1)}% / ${p.stage1_llm_calls}次</div></div>
+          </div>
+          <p style="font-size:14px; margin-bottom:12px;">${p.summary}</p>
+          ${clusters}
+          <h4 style="font-size:13px; color:var(--muted); margin:16px 0 8px;">全量 Web 特性表扫描明细</h4>
+          <table>
+            <thead><tr><th>特性</th><th>Web表</th><th>分区</th><th>当前行数</th><th>基线均值</th><th>站点覆盖</th><th>状态</th><th>异常原因</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        `;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    loadScenarios();
+    loadLineage();
+  </script>
+</body>
+</html>

@@ -1,0 +1,172 @@
+# DataScope-MAS 6-Layer Big Data Lineage & Metadata Configuration
+# Bottom-Up Pipeline:
+#   L1 (NMS) -> L2 (Raw .SIG Files) -> L3 (Collector Container)
+#   -> L4 (Parser & Hadoop Ingest) -> L5 (Spark PA -> CarbonData)
+#   -> L6 (Top-Level Feature Service Containers -> Web Tables)
+
+sites:
+  - id: SITE_BJ_001
+    region: Beijing
+    tier: core
+    baseline_hourly_rows: 12000
+  - id: SITE_BJ_002
+    region: Beijing
+    tier: core
+    baseline_hourly_rows: 11500
+  - id: SITE_BJ_003
+    region: Beijing
+    tier: edge
+    baseline_hourly_rows: 9800
+  - id: SITE_SH_001
+    region: Shanghai
+    tier: core
+    baseline_hourly_rows: 13000
+  - id: SITE_SH_002
+    region: Shanghai
+    tier: edge
+    baseline_hourly_rows: 10200
+  - id: SITE_SZ_001
+    region: Shenzhen
+    tier: core
+    baseline_hourly_rows: 12500
+  - id: SITE_GZ_001
+    region: Guangzhou
+    tier: core
+    baseline_hourly_rows: 11000
+  - id: SITE_GZ_002
+    region: Guangzhou
+    tier: edge
+    baseline_hourly_rows: 9500
+
+layers:
+  - id: L1_NMS
+    level: 1
+    name: 网管侧数据生成与发送
+    owner_team: NMS-网管运维团队
+  - id: L2_RAW_SIG
+    level: 2
+    name: 采集服务器原始SIG文件层
+    owner_team: Infra-采集接入团队
+  - id: L3_COLLECTOR
+    level: 3
+    name: 数据采集服务容器
+    owner_team: DataPlatform-采集服务团队
+  - id: L4_PARSER_HADOOP
+    level: 4
+    name: 数据解析与Hadoop入库容器
+    owner_team: DataPlatform-解析入库团队
+  - id: L5_SPARK_CARBON
+    level: 5
+    name: Spark PA汇聚与CarbonData层
+    owner_team: BigData-Spark计算团队
+  - id: L6_FEATURE_SERVING
+    level: 6
+    name: 顶层特性服务与Web表层
+    owner_team: Feature-各业务特性研发团队
+
+public_components:
+  - id: nms_gateway
+    layer: L1_NMS
+    name: 网管数据生成与发送网关
+    owner_team: NMS-网管运维团队
+    upstream: []
+  - id: raw_sig_landing
+    layer: L2_RAW_SIG
+    name: 采集服务器原始文件目录(.SIG)
+    owner_team: Infra-采集接入团队
+    upstream: [nms_gateway]
+  - id: collector_container
+    layer: L3_COLLECTOR
+    name: 数据采集服务容器(sig-collector-svc)
+    owner_team: DataPlatform-采集服务团队
+    upstream: [raw_sig_landing]
+  - id: parser_hdfs_container
+    layer: L4_PARSER_HADOOP
+    name: 二进制解析与Hadoop入库容器(sig-parser-hdfs-svc)
+    owner_team: DataPlatform-解析入库团队
+    upstream: [collector_container]
+
+carbon_tables:
+  - id: cd_pa_flow_agg
+    layer: L5_SPARK_CARBON
+    name: 公共流量PA汇聚表
+    spark_job: spark_pa_flow_agg_job
+    owner_team: BigData-Spark计算团队
+    upstream: [parser_hdfs_container]
+  - id: cd_pa_kpi_agg
+    layer: L5_SPARK_CARBON
+    name: 公共指标PA汇聚表
+    spark_job: spark_pa_kpi_agg_job
+    owner_team: BigData-Spark计算团队
+    upstream: [parser_hdfs_container]
+  - id: cd_pa_rf_agg
+    layer: L5_SPARK_CARBON
+    name: 射频覆盖PA汇聚表
+    spark_job: spark_pa_rf_agg_job
+    owner_team: BigData-Spark计算团队
+    upstream: [parser_hdfs_container]
+
+features:
+  - id: F1_TRAFFIC
+    name: 站点流量分析
+    aliases: ["流量分析", "站点流量", "流量特性", "traffic", "F1", "dm_traffic_hour", "dm_traffic_day"]
+    container: feat-traffic-svc
+    owner_team: Feature-流量特性研发组
+    upstream_carbon: [cd_pa_flow_agg]
+    web_tables:
+      - name: dm_traffic_hour
+        granularity: hour
+        description: 站点小时级流量统计表
+      - name: dm_traffic_day
+        granularity: day
+        description: 站点天级流量汇总表
+
+  - id: F2_QOE
+    name: 用户体验质量QoE
+    aliases: ["用户体验", "QoE", "qoe", "体验质量", "F2", "dm_qoe_hour", "dm_qoe_day"]
+    container: feat-qoe-svc
+    owner_team: Feature-QoE体验研发组
+    upstream_carbon: [cd_pa_flow_agg, cd_pa_kpi_agg]
+    web_tables:
+      - name: dm_qoe_hour
+        granularity: hour
+        description: 小时级用户体验QoE评估表
+      - name: dm_qoe_day
+        granularity: day
+        description: 天级用户体验QoE汇总表
+
+  - id: F3_ALARM
+    name: 告警根因统计
+    aliases: ["告警统计", "告警根因", "告警特性", "alarm", "F3", "dm_alarm_hour", "dm_alarm_day"]
+    container: feat-alarm-svc
+    owner_team: Feature-告警业务研发组
+    upstream_carbon: [cd_pa_kpi_agg]
+    web_tables:
+      - name: dm_alarm_hour
+        granularity: hour
+        description: 小时级网元告警汇总表
+      - name: dm_alarm_day
+        granularity: day
+        description: 天级网元告警汇总表
+
+  - id: F4_COVERAGE
+    name: 站点覆盖评估
+    aliases: ["覆盖评估", "站点覆盖", "射频覆盖", "coverage", "F4", "dm_coverage_day"]
+    container: feat-coverage-svc
+    owner_team: Feature-无线覆盖研发组
+    upstream_carbon: [cd_pa_rf_agg]
+    web_tables:
+      - name: dm_coverage_day
+        granularity: day
+        description: 天级站点覆盖质量评估表
+
+  - id: F5_CDR
+    name: 异常话单审计
+    aliases: ["话单审计", "异常话单", "话单特性", "cdr", "CDR", "F5", "dm_cdr_hour"]
+    container: feat-cdr-svc
+    owner_team: Feature-话单审计研发组
+    upstream_carbon: [cd_pa_flow_agg]
+    web_tables:
+      - name: dm_cdr_hour
+        granularity: hour
+        description: 小时级异常话单明细汇总表

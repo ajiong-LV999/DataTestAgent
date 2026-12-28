@@ -1,0 +1,217 @@
+[
+  {
+    "case_id": "SOP-L1-001",
+    "layer": "L1_NMS",
+    "fault_type": "NMS_SEND_BACKLOG",
+    "title": "网管侧数据发送队列堆积导致下游数据延迟或断流",
+    "symptoms": [
+      "nms send queue backlog > 10000",
+      "SFTP transfer throttled",
+      "网管侧数据生成正常但发送堆积",
+      "多站点数据到达延迟"
+    ],
+    "error_keywords": ["SEND_QUEUE_BACKLOG", "SFTP_THROTTLED", "backlog", "堆积", "发送队列"],
+    "root_cause_pattern": "网管侧数据生成模块正常，但外发通道（SFTP/Kafka/推送线程池）发生拥塞或限流，导致待发送队列严重堆积，采集服务器未能按时收到 .SIG 文件。",
+    "remediation_steps": [
+      "1. 登录网管发送节点检查外发队列深度与网络带宽占用（`nms-cli queue status`）。",
+      "2. 检查与采集服务器之间的 SFTP 连接池是否打满或存在防火墙限速策略。",
+      "3. 临时调大发送并发线程数并开启历史堆积数据追数通道，待队列降至 1000 以下后恢复常规配置。",
+      "4. 下游追数完成后，触发 Spark PA 与受影响特性的小时/天表补算任务。"
+    ],
+    "owner_team": "NMS-网管运维团队"
+  },
+  {
+    "case_id": "SOP-L1-002",
+    "layer": "L1_NMS",
+    "fault_type": "NMS_SITE_GEN_STOP",
+    "title": "网管侧单站点原始数据生成中断",
+    "symptoms": [
+      "site generation count = 0",
+      "单站点网管侧无数据产出",
+      "NMS agent heartbeat lost for site"
+    ],
+    "error_keywords": ["GEN_STOPPED", "HEARTBEAT_LOST", "数据生成中断", "生成量为0"],
+    "root_cause_pattern": "特定物理站点与网管侧南向采集代理失联或性能统计开关关闭，导致该站点在网管侧未生成原始数据。",
+    "remediation_steps": [
+      "1. 在网管北向控制台确认该站点（SiteID）是否处于退服/割接/维护态。",
+      "2. 检查网管南向协议链路（SNMP/NETCONF）与站点 Agent 心跳状态。",
+      "3. 恢复站点采集任务后，确认最新周期的 .SIG 文件已生成并外发。"
+    ],
+    "owner_team": "NMS-网管运维团队"
+  },
+  {
+    "case_id": "SOP-L2-001",
+    "layer": "L2_RAW_SIG",
+    "fault_type": "SIG_FILE_MISSING",
+    "title": "采集服务器落地目录缺失指定站点 .SIG 原始文件",
+    "symptoms": [
+      "raw sig file missing on collector landing server",
+      "网管已发送成功但采集服务器无对应站点 .SIG 文件",
+      "transfer path mismatch or premature cleanup"
+    ],
+    "error_keywords": ["FILE_MISSING", "SIG_NOT_FOUND", "原始文件缺失", "路由错误"],
+    "root_cause_pattern": "网管侧已显示外发成功，但采集服务器目标目录未检索到 `{SiteID}_{Timestamp}_{Random}_.SIG` 文件，常见原因为中转目录挂载异常、SFTP 路由配置错误或清理脚本误删。",
+    "remediation_steps": [
+      "1. 核对网管外发目标目录与采集服务器 NFS/本地挂载路径是否一致。",
+      "2. 检查采集服务器 `/var/log/sftp.log` 与定时清理任务（logrotate/cron）是否误删近期 .SIG 文件。",
+      "3. 联系网管侧按 SiteID 和时间窗口重推缺失批次的 .SIG 文件。"
+    ],
+    "owner_team": "Infra-采集接入团队"
+  },
+  {
+    "case_id": "SOP-L2-002",
+    "layer": "L2_RAW_SIG",
+    "fault_type": "SIG_ZERO_BYTE_DISK_FULL",
+    "title": "采集服务器磁盘满导致 .SIG 文件截断为 0 字节",
+    "symptoms": [
+      "0-byte .SIG file detected",
+      "disk usage >= 98%",
+      "No space left on device",
+      "文件存在但大小为0字节"
+    ],
+    "error_keywords": ["ZERO_BYTE", "ENOSPC", "DISK_FULL", "0字节", "磁盘满"],
+    "root_cause_pattern": "采集服务器数据盘可用空间耗尽（>=98%），导致新写入的 .SIG 文件被截断为空文件（0 bytes），触发下游解析失败或空入库。",
+    "remediation_steps": [
+      "1. 登录采集服务器执行 `df -h` 确认落地分区磁盘占用情况。",
+      "2. 清理已归档超过保留期的历史 .SIG 文件及过期临时文件，释放至少 20% 磁盘空间。",
+      "3. 删除损坏的 0 字节 .SIG 文件并触发网管侧重传对应时段原始文件。"
+    ],
+    "owner_team": "Infra-采集接入团队"
+  },
+  {
+    "case_id": "SOP-L3-001",
+    "layer": "L3_COLLECTOR",
+    "fault_type": "COLLECTOR_CONTAINER_OOM",
+    "title": "数据采集服务容器 OOM 重启或调度卡死",
+    "symptoms": [
+      "collector container CrashLoopBackOff",
+      "OOMKilled exit code 137",
+      "原始目录 .SIG 正常落地但未被定时采集",
+      "collector heartbeat timeout"
+    ],
+    "error_keywords": ["OOMKilled", "CrashLoopBackOff", "COLLECTOR_STALLED", "采集服务容器", "exit 137"],
+    "root_cause_pattern": "采集服务容器（sig-collector-svc）因内存泄漏或大文件批次并发扫描发生 OOMKilled / 调度线程死锁，导致磁盘上的 .SIG 文件未被拉取至下游解析队列。",
+    "remediation_steps": [
+      "1. 查看容器状态与重启记录（`kubectl describe pod sig-collector-svc`），保存 JVM/Python Heap Dump 供开发分析。",
+      "2. 临时调高容器 memory limit 并重启 Pod，观察采集积压积压水位是否开始下降。",
+      "3. 检查文件扫描批量参数（`batch_size`），避免单次加载过多大文件引发再次 OOM。"
+    ],
+    "owner_team": "DataPlatform-采集服务团队"
+  },
+  {
+    "case_id": "SOP-L4-001",
+    "layer": "L4_PARSER_HADOOP",
+    "fault_type": "PARSER_BINARY_PROTOCOL_ERROR",
+    "title": "二进制 .SIG 协议头版本不兼容导致解析失败率飙升",
+    "symptoms": [
+      "SIG binary magic header mismatch",
+      "struct unpack error",
+      "parse_error_rate > 90%",
+      "Hadoop partition row count = 0"
+    ],
+    "error_keywords": ["BINARY_PROTOCOL_MISMATCH", "MAGIC_HEADER_ERROR", "UNPACK_ERROR", "解析失败", "二进制"],
+    "root_cause_pattern": "上游网管升级了 .SIG 二进制编码版本（Schema/Magic Header 变更），而数据解析容器（sig-parser-hdfs-svc）尚未同步升级解码器，导致批次解析全部报错并丢弃，无数据写入 Hadoop。",
+    "remediation_steps": [
+      "1. 抽样异常 .SIG 文件校验前 16 字节文件头魔数与协议版本号。",
+      "2. 联系网管团队与解析研发团队确认协议变更单，发布兼容新版本协议的解析镜像。",
+      "3. 上线新版解析容器后，从原始归档区重新回放失败时段的 .SIG 文件入 Hadoop。"
+    ],
+    "owner_team": "DataPlatform-解析入库团队"
+  },
+  {
+    "case_id": "SOP-L4-002",
+    "layer": "L4_PARSER_HADOOP",
+    "fault_type": "HDFS_WRITE_TIMEOUT",
+    "title": "解析服务写入 Hadoop/HDFS 超时失败",
+    "symptoms": [
+      "HDFS NameNode RPC timeout",
+      "SafeModeException or DataNode write pipeline error",
+      "解析成功但入库失败"
+    ],
+    "error_keywords": ["HDFS_WRITE_TIMEOUT", "NameNode", "SafeModeException", "Hadoop入库失败", "ConnectTimeout"],
+    "root_cause_pattern": "二进制 .SIG 数据在解析容器内解码正常，但在写入 Hadoop/HDFS 目标分区时遭遇 NameNode 响应超时、SafeMode 或 DataNode 管线异常，导致入库失败。",
+    "remediation_steps": [
+      "1. 检查 Hadoop NameNode HA 状态、GC 停顿与磁盘/带宽健康指标。",
+      "2. 确认目标 HDFS 目录权限及配额（Quota）是否超限。",
+      "3. 集群恢复后重跑解析容器死信队列中的待入库批次，并触发下游 Spark PA 补算。"
+    ],
+    "owner_team": "DataPlatform-解析入库团队"
+  },
+  {
+    "case_id": "SOP-L5-001",
+    "layer": "L5_SPARK_CARBON",
+    "fault_type": "SPARK_PA_OOM_DATA_SKEW",
+    "title": "Spark PA 汇聚作业因数据倾斜触发 Executor OOM",
+    "symptoms": [
+      "Container killed by YARN for exceeding memory limits",
+      "java.lang.OutOfMemoryError: GC overhead limit exceeded",
+      "shared CarbonData table empty while Hadoop input normal",
+      "多个共享同一 CarbonData 表的特性同时断流"
+    ],
+    "error_keywords": ["OutOfMemoryError", "DATA_SKEW", "ExecutorLostFailure", "Spark PA", "OOM"],
+    "root_cause_pattern": "Spark PA 汇聚任务在按 SiteID/SessionKey 执行 Shuffle 聚合时遭遇严重热点数据倾斜，导致单个 Executor 内存溢出失败，进而造成共享 CarbonData 表分区未产出，波及所有下游依赖特性。",
+    "remediation_steps": [
+      "1. 在 Spark UI 检查失败 Stage 的 Task 数据量分布，定位发生倾斜的热点 Key/SiteID。",
+      "2. 开启 Spark AQE 自动倾斜优化（`spark.sql.adaptive.skewJoin.enabled=true`）或对热点 Key 增加随机盐值两阶段聚合。",
+      "3. 临时调大 `spark.executor.memoryOverhead` 后重跑失败的 PA 汇聚任务，随后自动级联补算受影响特性表。"
+    ],
+    "owner_team": "BigData-Spark计算团队"
+  },
+  {
+    "case_id": "SOP-L5-002",
+    "layer": "L5_SPARK_CARBON",
+    "fault_type": "CARBON_LOCK_TIMEOUT",
+    "title": "CarbonData 表写锁冲突超时导致分区提交失败",
+    "symptoms": [
+      "CarbonData LockTimeoutException",
+      "Table is locked for updation",
+      "compaction conflict with hourly load"
+    ],
+    "error_keywords": ["LockTimeoutException", "CARBON_LOCK_TIMEOUT", "Table is locked", "CarbonData", "写锁冲突"],
+    "root_cause_pattern": "CarbonData 后台 Compaction（段合并）任务与小时级 Spark PA 写入任务并发争抢表级写锁超时，导致该时段数据提交回滚，依赖该公共表的多个特性断流。",
+    "remediation_steps": [
+      "1. 检查 CarbonData 元数据目录 `.lock` 文件状态与正在运行的 Compaction 任务。",
+      "2. 若确认为僵尸锁，执行 `CLEAN FILES` 或按规范释放超时锁；调整 Compaction 窗口错峰避开整点写入。",
+      "3. 重跑失败时段的 Spark PA 作业，确认 CarbonData Segment 状态为 Success 后重算下游特性表。"
+    ],
+    "owner_team": "BigData-Spark计算团队"
+  },
+  {
+    "case_id": "SOP-L6-001",
+    "layer": "L6_FEATURE_SERVING",
+    "fault_type": "FEATURE_SQL_SCHEMA_ERROR",
+    "title": "顶层特性服务容器自身 SQL/代码异常（不影响公共组件与兄弟特性）",
+    "symptoms": [
+      "only one feature table failed while sibling features healthy",
+      "CarbonData upstream verified normal",
+      "SQL AnalysisException / Column not found / NullPointerException in feature container"
+    ],
+    "error_keywords": ["AnalysisException", "SQL_EXECUTION_ERROR", "SCHEMA_MISMATCH", "特性服务容器", "字段不存在"],
+    "root_cause_pattern": "底层公共链路与共享 CarbonData 表数据完全正常，且兄弟特性表数据无异常；故障严格隔离在单一特性服务容器内部（常见于新版本发布引入 SQL 语法/字段引用错误或调度异常）。",
+    "remediation_steps": [
+      "1. 联系对应特性研发团队查看最近一次发布变更记录与容器 ERROR 日志堆栈。",
+      "2. 修复 SQL 字段映射或回滚至上一稳定版本镜像。",
+      "3. 触发该特性对应时间窗口的天表/小时表补数任务并验证 Web 展示恢复。"
+    ],
+    "owner_team": "Feature-各业务特性研发团队"
+  },
+  {
+    "case_id": "SOP-L6-002",
+    "layer": "L6_FEATURE_SERVING",
+    "fault_type": "FEATURE_CONTAINER_CRASH",
+    "title": "顶层特性服务容器调度挂起或实例宕机",
+    "symptoms": [
+      "feature container down / scheduler missed trigger",
+      "only single feature missing latest partition",
+      "upstream carbon table healthy"
+    ],
+    "error_keywords": ["CONTAINER_DOWN", "SCHEDULER_MISSED", "HEALTHCHECK_FAILED", "特性容器宕机"],
+    "root_cause_pattern": "单一特性服务容器实例挂起、健康检查失败或内部定时调度器未触发汇总作业，导致目标 Web 展示表缺失最新分区。",
+    "remediation_steps": [
+      "1. 检查目标特性服务容器存活状态与 Pod 事件日志，重启异常实例。",
+      "2. 核查特性内部调度器（Cron/Airflow DAG）是否处于 Paused 状态或存在锁死。",
+      "3. 恢复后手动补跑缺失的汇总作业并核验 Web 表行数。"
+    ],
+    "owner_team": "Feature-各业务特性研发团队"
+  }
+]
