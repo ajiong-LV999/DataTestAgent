@@ -12,13 +12,15 @@ class TroubleshootingState(TypedDict, total=False):
     target_feature_id: str | None
     target_feature_name: str | None
     target_table: str | None
+    target_metric_id: str | None
+    target_metric_name: str | None
     partition_key: str
     hour_key: str
     date_key: str
     site_id: str | None
 
     # Lineage & Planning
-    strategy: str  # sibling_correlation | binary_search | site_fast_path | clarify
+    strategy: str  # sibling_correlation | binary_search | site_fast_path | metric_lineage_drilldown | clarify
     upstream_carbons: list[str]
     sibling_features: list[dict[str, Any]]
     next_agent: str

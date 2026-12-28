@@ -107,9 +107,11 @@ def run_benchmark() -> dict[str, Any]:
     # Patrol & Alert Convergence Benchmark
     patrol_cases = [
         ("HEALTHY", 0, 0),
-        ("SC08_SPARK_OOM_SKEW", 5, 1),  # 5 web tables across F1/F2/F5 -> 1 shared root cause
-        ("SC05_COLLECTOR_OOM", 8, 1),   # All 8 web tables -> 1 public root cause
-        ("SC11_COMPOUND_FAULT", 5, 2),  # F2(2)+F3(2)+F4(1)=5 anomalous tables -> 2 distinct root causes!
+        ("SC08_SPARK_OOM_SKEW", 5, 1),          # 5 web tables across F1/F2/F5 -> 1 shared root cause
+        ("SC05_COLLECTOR_OOM", 8, 1),           # All 8 web tables -> 1 public root cause
+        ("SC11_COMPOUND_FAULT", 5, 2),          # F2(2)+F3(2)+F4(1)=5 anomalous tables -> 2 distinct root causes!
+        ("SC13_SPARK_FORMULA_BUG", 2, 1),       # Silent metric null across F2+F5 -> 1 shared column root cause!
+        ("SC12_NMS_METRIC_IE_MISSING", 1, 1),   # Silent NMS IE missing on F2 only -> L1 root cause!
     ]
     patrol_results: list[dict[str, Any]] = []
     for sc_id, exp_raw, exp_conv in patrol_cases:
@@ -160,7 +162,7 @@ def run_benchmark() -> dict[str, Any]:
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Pretty Rich output
-    tbl = Table(title="DataScope-MAS 12-Scenario Automated RCA Benchmark")
+    tbl = Table(title="DataScope-MAS 15-Scenario Automated RCA Benchmark")
     tbl.add_column("Scenario", style="cyan")
     tbl.add_column("Exp Layer")
     tbl.add_column("Pred Layer")

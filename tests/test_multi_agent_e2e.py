@@ -35,9 +35,12 @@ def _isolated_settings(tmp_path) -> Settings:
         ("SC09_CARBON_LOCK", "L5_SPARK_CARBON", "cd_pa_kpi_agg", "CARBON_LOCK_TIMEOUT"),
         ("SC10_FEATURE_SQL_BUG", "L6_FEATURE_SERVING", "F1_TRAFFIC", "FEATURE_SQL_SCHEMA_ERROR"),
         ("SC11_COMPOUND_FAULT", "L6_FEATURE_SERVING", "F4_COVERAGE", "FEATURE_CONTAINER_CRASH"),
+        ("SC12_NMS_METRIC_IE_MISSING", "L1_NMS", "nms_gateway", "NMS_METRIC_IE_MISSING"),
+        ("SC13_SPARK_FORMULA_BUG", "L5_SPARK_CARBON", "cd_pa_flow_agg", "SPARK_METRIC_FORMULA_BUG"),
+        ("SC14_COLLECTOR_BACKLOG_LAG", "L3_COLLECTOR", "collector_container", "COLLECTOR_BACKLOG_LAG"),
     ],
 )
-def test_all_eleven_fault_scenarios(
+def test_all_fourteen_fault_scenarios(
     tmp_path,
     scenario_id: str,
     expected_layer: str,
@@ -120,3 +123,22 @@ def test_daily_patrol_zero_llm_healthy_and_compound_convergence(tmp_path) -> Non
     assert p_comp.converged_incidents_count == 2
     faults = {c.rca_report.fault_type for c in p_comp.clusters if c.rca_report}
     assert faults == {"CARBON_LOCK_TIMEOUT", "FEATURE_CONTAINER_CRASH"}
+
+    # Silent metric formula bug (SC13): total rows normal, 2 tables share avg_rtt_ms -> converged to 1 incident!
+    sim.inject_scenario("SC13_SPARK_FORMULA_BUG")
+    p_metric = patrol.run_patrol(persist_traces=False)
+    assert p_metric.raw_alerts_count == 2
+    assert p_metric.converged_incidents_count == 1
+    assert p_metric.clusters[0].rca_report is not None
+    assert p_metric.clusters[0].rca_report.fault_type == "SPARK_METRIC_FORMULA_BUG"
+    assert set(p_metric.clusters[0].rca_report.impact_scope.affected_features) == {"F2_QOE", "F5_CDR"}
+
+    # Silent NMS IE missing (SC12): total rows normal, F1/F5 healthy, ONLY F2 video_stall_rate null -> L1 NMS!
+    sim.inject_scenario("SC12_NMS_METRIC_IE_MISSING")
+    p_ie = patrol.run_patrol(persist_traces=False)
+    assert p_ie.raw_alerts_count == 1
+    assert p_ie.converged_incidents_count == 1
+    assert p_ie.clusters[0].rca_report is not None
+    assert p_ie.clusters[0].rca_report.root_cause_layer is not None
+    assert p_ie.clusters[0].rca_report.root_cause_layer.value == "L1_NMS"
+    assert p_ie.clusters[0].rca_report.fault_type == "NMS_METRIC_IE_MISSING"

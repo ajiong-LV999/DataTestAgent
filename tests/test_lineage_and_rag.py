@@ -59,3 +59,20 @@ def test_hybrid_rag_sop_retrieval() -> None:
 
     res_sig = kb.search("采集盘满 0字节 ENOSPC", layer_hint="L2_RAW_SIG")
     assert res_sig and res_sig[0].case_id == "SOP-L2-002"
+
+    res_formula = kb.search("SPARK_METRIC_FORMULA_BUG FORMULA_NULL_OUTPUT 指标公式", layer_hint="L5_SPARK_CARBON")
+    assert res_formula and res_formula[0].case_id == "SOP-L5-003"
+
+
+def test_column_level_metric_lineage_and_impact() -> None:
+    lineage = LineageEngine()
+    # avg_rtt_ms is shared by F2_QOE and F5_CDR (NOT F1_TRAFFIC even though all 3 share cd_pa_flow_agg!)
+    m_rtt = lineage.resolve_metric("平均时延 avg_rtt_ms")
+    assert m_rtt is not None and m_rtt.id == "avg_rtt_ms"
+    impact_rtt = lineage.get_metric_impact("avg_rtt_ms")
+    assert set(impact_rtt["features"]) == {"F2_QOE", "F5_CDR"}
+
+    # video_stall_rate is used ONLY by F2_QOE on shared cd_pa_flow_agg
+    m_vid = lineage.resolve_metric("视频卡顿率")
+    assert m_vid is not None and m_vid.sig_ie_tag == "0x2004"
+    assert lineage.get_metric_impact("video_stall_rate")["features"] == ["F2_QOE"]

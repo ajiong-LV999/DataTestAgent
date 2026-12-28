@@ -132,9 +132,56 @@ class BigDataSimulator:
                 container_status TEXT NOT NULL,
                 files_expected INTEGER NOT NULL,
                 files_collected INTEGER NOT NULL,
+                backlog_files INTEGER NOT NULL DEFAULT 0,
                 lag_seconds INTEGER NOT NULL,
                 restart_count INTEGER NOT NULL,
                 error_code TEXT
+            );
+
+            CREATE TABLE nms_ie_config (
+                ie_group TEXT NOT NULL,
+                ie_tag TEXT NOT NULL,
+                metric_id TEXT NOT NULL,
+                hour_key TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                reported_ratio REAL NOT NULL,
+                status TEXT NOT NULL,
+                PRIMARY KEY (ie_tag, hour_key)
+            );
+
+            CREATE TABLE hadoop_field_stats (
+                hour_key TEXT NOT NULL,
+                hadoop_field TEXT NOT NULL,
+                metric_id TEXT NOT NULL,
+                total_rows INTEGER NOT NULL,
+                null_rate REAL NOT NULL,
+                status TEXT NOT NULL,
+                PRIMARY KEY (hour_key, hadoop_field)
+            );
+
+            CREATE TABLE carbon_column_stats (
+                carbon_table TEXT NOT NULL,
+                carbon_column TEXT NOT NULL,
+                metric_id TEXT NOT NULL,
+                hour_key TEXT NOT NULL,
+                total_rows INTEGER NOT NULL,
+                null_rate REAL NOT NULL,
+                formula_name TEXT NOT NULL,
+                formula_version TEXT NOT NULL,
+                formula_status TEXT NOT NULL,
+                error_detail TEXT,
+                PRIMARY KEY (carbon_table, carbon_column, hour_key)
+            );
+
+            CREATE TABLE web_metric_stats (
+                table_name TEXT NOT NULL,
+                feature_id TEXT NOT NULL,
+                metric_id TEXT NOT NULL,
+                partition_key TEXT NOT NULL,
+                total_rows INTEGER NOT NULL,
+                null_rate REAL NOT NULL,
+                avg_value REAL NOT NULL,
+                PRIMARY KEY (table_name, metric_id, partition_key)
             );
 
             CREATE TABLE hadoop_partitions (
@@ -231,6 +278,7 @@ class BigDataSimulator:
         rng: random.Random,
         zero_byte: bool = False,
         bad_protocol: bool = False,
+        omit_ie_tags: set[str] | None = None,
     ) -> Path:
         dt = datetime.strptime(hour_key, "%Y-%m-%d %H:%M")
         ts_str = dt.strftime("%Y%m%d%H%M%S")
@@ -241,8 +289,11 @@ class BigDataSimulator:
             fpath.write_bytes(b"")
         else:
             magic = b"SIGV3\xff\xee\x00" if bad_protocol else b"SIGV2\x00\x01\x00"
-            payload = f"SITE={site_id};TS={ts_str};RECORDS=10000".encode("utf-8")
-            fpath.write_bytes(magic + payload + bytes(rng.getrandbits(8) for _ in range(128)))
+            all_tags = [m.sig_ie_tag for m in self.lineage.metrics.values()]
+            kept_tags = [t for t in all_tags if not omit_ie_tags or t not in omit_ie_tags]
+            ie_str = ",".join(kept_tags)
+            payload = f"SITE={site_id};TS={ts_str};RECORDS=10000;IE={ie_str};".encode("utf-8")
+            fpath.write_bytes(magic + payload + bytes(rng.getrandbits(8) for _ in range(96)))
         return fpath
 
     def _populate_baseline(
@@ -336,11 +387,63 @@ class BigDataSimulator:
             conn.execute(
                 """
                 INSERT INTO collector_runs
-                (run_id, hour_key, container_status, files_expected, files_collected, lag_seconds, restart_count, error_code)
-                VALUES (?, ?, 'RUNNING', ?, ?, ?, 0, '')
+                (run_id, hour_key, container_status, files_expected, files_collected, backlog_files, lag_seconds, restart_count, error_code)
+                VALUES (?, ?, 'RUNNING', ?, ?, 0, ?, 0, '')
                 """,
                 (run_id, hour_key, len(sites), len(sites), rng.randint(5, 35)),
             )
+
+            # Column/Metric-level healthy baseline (L1 IE config, L4 Hadoop fields, L5 Carbon cols, L6 Web metrics)
+            for m in self.lineage.metrics.values():
+                conn.execute(
+                    """
+                    INSERT INTO nms_ie_config
+                    (ie_group, ie_tag, metric_id, hour_key, enabled, reported_ratio, status)
+                    VALUES (?, ?, ?, ?, 1, 0.998, 'OK')
+                    """,
+                    (m.nms_ie_group, m.sig_ie_tag, m.id, hour_key),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO hadoop_field_stats
+                    (hour_key, hadoop_field, metric_id, total_rows, null_rate, status)
+                    VALUES (?, ?, ?, ?, ?, 'OK')
+                    """,
+                    (hour_key, m.hadoop_field, m.id, total_hour_rows, round(rng.uniform(0.001, 0.004), 4)),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO carbon_column_stats
+                    (carbon_table, carbon_column, metric_id, hour_key, total_rows, null_rate, formula_name, formula_version, formula_status, error_detail)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'v3.3', 'OK', '')
+                    """,
+                    (
+                        m.carbon_table,
+                        m.carbon_column,
+                        m.id,
+                        hour_key,
+                        int(total_hour_rows * 0.9),
+                        round(rng.uniform(0.001, 0.005), 4),
+                        m.spark_formula,
+                    ),
+                )
+                for wc in m.web_columns:
+                    conn.execute(
+                        """
+                        INSERT INTO web_metric_stats
+                        (table_name, feature_id, metric_id, partition_key, total_rows, null_rate, avg_value)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            wc["table"],
+                            wc["feature_id"],
+                            m.id,
+                            hour_key,
+                            int(total_hour_rows * 0.68),
+                            round(rng.uniform(0.001, 0.006), 4),
+                            round(rng.uniform(12.0, 48.0), 2),
+                        ),
+                    )
 
             # L5 Spark PA Jobs
             for cid, cmeta in self.lineage.carbon_tables.items():
@@ -471,6 +574,14 @@ class BigDataSimulator:
                 self._inject_l6_feature_container_crash(
                     conn, hour_key, day_key, feature_id="F4_COVERAGE"
                 )
+            elif scenario_id == "SC12_NMS_METRIC_IE_MISSING":
+                self._inject_l1_metric_ie_missing(
+                    conn, hour_key, dt_ts, metric_id="video_stall_rate"
+                )
+            elif scenario_id == "SC13_SPARK_FORMULA_BUG":
+                self._inject_l5_spark_formula_bug(conn, hour_key, metric_id="avg_rtt_ms")
+            elif scenario_id == "SC14_COLLECTOR_BACKLOG_LAG":
+                self._inject_l3_collector_backlog(conn, hour_key, day_key)
 
             active_faults = state["active_faults"] + [scenario_id]
             self._set_state(conn, "active_scenario", scenario_id)
@@ -858,4 +969,157 @@ class BigDataSimulator:
             hour_key,
             f"CONTAINER_DOWN: HEALTHCHECK_FAILED and SCHEDULER_MISSED for {feat.container}; daily table not produced.",
             error_code="CONTAINER_DOWN",
+        )
+
+    def _inject_l1_metric_ie_missing(
+        self, conn: sqlite3.Connection, hour_key: str, dt_ts: str, metric_id: str
+    ) -> None:
+        """
+        Silent Data Corruption (Case 1):
+        All containers & Spark jobs succeed and table row_count is completely normal,
+        but NMS disabled IE reporting for `metric_id`, so physical .SIG files omit its TLV tag,
+        causing L4 Hadoop field, L5 Carbon column, and L6 Web metric column to be 100% NULL.
+        """
+        m = self.lineage.metrics[metric_id]
+        # 1. Disable L1 NMS IE reporting template
+        conn.execute(
+            """
+            UPDATE nms_ie_config
+            SET enabled=0, reported_ratio=0.0, status='IE_DISABLED'
+            WHERE ie_tag=? AND hour_key=?
+            """,
+            (m.sig_ie_tag, hour_key),
+        )
+        # 2. Rewrite physical .SIG files without that IE tag (files stay intact & non-empty!)
+        rng = random.Random(self.seed + 12)
+        self._delete_sig_files(dt_ts)
+        for site_id in self.lineage.sites:
+            self._create_sig_file(site_id, hour_key, rng, omit_ie_tags={m.sig_ie_tag})
+
+        # 3. Cascade 100% NULL down column-level telemetry (table row counts stay normal!)
+        conn.execute(
+            """
+            UPDATE hadoop_field_stats
+            SET null_rate=1.0, status='ALL_NULL'
+            WHERE hadoop_field=? AND hour_key=?
+            """,
+            (m.hadoop_field, hour_key),
+        )
+        conn.execute(
+            """
+            UPDATE carbon_column_stats
+            SET null_rate=1.0, formula_status='UPSTREAM_FIELD_NULL',
+                error_detail='Input Hadoop field contains 100% NULL values'
+            WHERE carbon_table=? AND carbon_column=? AND hour_key=?
+            """,
+            (m.carbon_table, m.carbon_column, hour_key),
+        )
+        conn.execute(
+            """
+            UPDATE web_metric_stats
+            SET null_rate=1.0, avg_value=0.0
+            WHERE metric_id=? AND partition_key=?
+            """,
+            (metric_id, hour_key),
+        )
+        self._append_log(
+            "nms_gateway",
+            "WARN",
+            hour_key,
+            f"NMS_METRIC_IE_MISSING: Template change disabled {m.nms_ie_group} (IE tag {m.sig_ie_tag}); .SIG emitted without {m.hadoop_field}.",
+            error_code="NMS_METRIC_IE_MISSING",
+        )
+
+    def _inject_l5_spark_formula_bug(
+        self, conn: sqlite3.Connection, hour_key: str, metric_id: str
+    ) -> None:
+        """
+        Silent Data Corruption (Case 2):
+        L1-L4 (including Hadoop raw field) are 100% healthy and Spark PA job exits SUCCESS,
+        but the Spark PA metric formula introduced a bug writing 100% NULL to CarbonData column,
+        affecting ONLY the subset of features that consume this column!
+        """
+        m = self.lineage.metrics[metric_id]
+        conn.execute(
+            """
+            UPDATE carbon_column_stats
+            SET null_rate=1.0, formula_version='v3.4-bad', formula_status='FORMULA_NULL_OUTPUT',
+                error_detail='SPARK_METRIC_FORMULA_BUG: calc_avg_rtt_ms v3.4 division-by-zero / unguarded cast produced 100% NULL while input ie_rtt_ms is 99.8% non-null'
+            WHERE carbon_table=? AND carbon_column=? AND hour_key=?
+            """,
+            (m.carbon_table, m.carbon_column, hour_key),
+        )
+        conn.execute(
+            """
+            UPDATE web_metric_stats
+            SET null_rate=1.0, avg_value=0.0
+            WHERE metric_id=? AND partition_key=?
+            """,
+            (metric_id, hour_key),
+        )
+        self._append_log(
+            "spark_pa",
+            "WARN",
+            hour_key,
+            f"SPARK_METRIC_FORMULA_BUG on {m.carbon_table}.{m.carbon_column}: {m.spark_formula} v3.4 yielded 100% NULL (FORMULA_NULL_OUTPUT) despite valid Hadoop input.",
+            error_code="SPARK_METRIC_FORMULA_BUG",
+        )
+
+    def _inject_l3_collector_backlog(
+        self, conn: sqlite3.Connection, hour_key: str, day_key: str
+    ) -> None:
+        """
+        Collector Backlog / Severe Lag (Case 3):
+        L1 & L2 .SIG files are completely intact, L3 collector container is RUNNING (not OOM),
+        but thread-pool congestion causes severe file backlog & lag, dropping downstream rows by ~88%.
+        """
+        conn.execute(
+            """
+            UPDATE collector_runs
+            SET container_status='RUNNING', files_collected=1, backlog_files=24,
+                lag_seconds=4200, restart_count=0, error_code='COLLECTOR_BACKLOG_LAG'
+            WHERE hour_key=?
+            """,
+            (hour_key,),
+        )
+        conn.execute(
+            """
+            UPDATE hadoop_partitions
+            SET parsed_rows=CAST(parsed_rows * 0.12 AS INTEGER),
+                hdfs_written_rows=CAST(hdfs_written_rows * 0.12 AS INTEGER),
+                parse_status='PARTIAL_DELAY', hdfs_status='PARTIAL_DELAY',
+                error_code='UPSTREAM_LAG'
+            WHERE hour_key=?
+            """,
+            (hour_key,),
+        )
+        conn.execute(
+            """
+            UPDATE spark_pa_jobs
+            SET input_rows=CAST(input_rows * 0.12 AS INTEGER),
+                output_rows=CAST(output_rows * 0.12 AS INTEGER),
+                error_code='UPSTREAM_LAG',
+                error_message='Severe input row drop (~88%) due to upstream ingestion lag'
+            WHERE hour_key=?
+            """,
+            (hour_key,),
+        )
+        conn.execute(
+            "UPDATE carbon_partitions SET row_count=CAST(row_count * 0.12 AS INTEGER) WHERE hour_key=?",
+            (hour_key,),
+        )
+        conn.execute(
+            "UPDATE web_table_partitions SET row_count=CAST(row_count * 0.12 AS INTEGER) WHERE partition_key=?",
+            (hour_key,),
+        )
+        conn.execute(
+            "UPDATE web_table_partitions SET row_count=CAST(row_count * 0.45 AS INTEGER) WHERE partition_key=?",
+            (day_key,),
+        )
+        self._append_log(
+            "sig-collector-svc",
+            "ERROR",
+            hour_key,
+            "COLLECTOR_BACKLOG_LAG: BACKLOG_HIGH collector worker pool congested, backlog_files=24, lag_seconds=4200 (only 1/8 files collected).",
+            error_code="COLLECTOR_BACKLOG_LAG",
         )

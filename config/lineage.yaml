@@ -170,3 +170,67 @@ features:
       - name: dm_cdr_hour
         granularity: hour
         description: 小时级异常话单明细汇总表
+
+# Column / Metric-Level Lineage (Web Metric -> Carbon Column -> Spark Formula -> Hadoop Field -> .SIG IE Tag -> NMS Group)
+metrics:
+  - id: video_stall_rate
+    name: 视频卡顿率
+    aliases: ["视频卡顿率", "卡顿率", "视频卡顿", "video_stall_rate", "video_stall"]
+    carbon_table: cd_pa_flow_agg
+    carbon_column: video_stall_cnt
+    spark_formula: calc_video_stall_v2
+    hadoop_field: ie_video_stall
+    sig_ie_tag: "0x2004"
+    nms_ie_group: NMS_IE_GROUP_QOE
+    web_columns:
+      - feature_id: F2_QOE
+        table: dm_qoe_hour
+        column: video_stall_rate
+
+  - id: avg_rtt_ms
+    name: 平均往返时延RTT
+    aliases: ["平均时延", "往返时延", "平均往返时延", "时延指标", "avg_rtt_ms", "rtt_ms", "RTT"]
+    carbon_table: cd_pa_flow_agg
+    carbon_column: rtt_ms
+    spark_formula: calc_avg_rtt_ms
+    hadoop_field: ie_rtt_ms
+    sig_ie_tag: "0x1002"
+    nms_ie_group: NMS_IE_GROUP_FLOW
+    web_columns:
+      - feature_id: F2_QOE
+        table: dm_qoe_hour
+        column: avg_rtt_ms
+      - feature_id: F5_CDR
+        table: dm_cdr_hour
+        column: avg_rtt_ms
+
+  - id: dl_throughput_mbps
+    name: 下行吞吐率
+    aliases: ["下行吞吐", "下行吞吐率", "下行流量", "dl_throughput_mbps", "dl_bytes"]
+    carbon_table: cd_pa_flow_agg
+    carbon_column: dl_bytes
+    spark_formula: calc_dl_throughput
+    hadoop_field: ie_dl_bytes
+    sig_ie_tag: "0x1001"
+    nms_ie_group: NMS_IE_GROUP_FLOW
+    web_columns:
+      - feature_id: F1_TRAFFIC
+        table: dm_traffic_hour
+        column: dl_throughput_mbps
+      - feature_id: F2_QOE
+        table: dm_qoe_hour
+        column: dl_throughput_mbps
+
+  - id: drop_call_rate
+    name: 掉话率
+    aliases: ["掉话率", "drop_call_rate", "drop_call"]
+    carbon_table: cd_pa_kpi_agg
+    carbon_column: drop_call_cnt
+    spark_formula: calc_drop_call_rate
+    hadoop_field: ie_drop_call
+    sig_ie_tag: "0x3001"
+    nms_ie_group: NMS_IE_GROUP_KPI
+    web_columns:
+      - feature_id: F3_ALARM
+        table: dm_alarm_hour
+        column: drop_call_rate

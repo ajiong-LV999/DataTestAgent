@@ -40,6 +40,20 @@ class SiteMeta:
     baseline_hourly_rows: int
 
 
+@dataclass(frozen=True)
+class MetricMeta:
+    id: str
+    name: str
+    aliases: tuple[str, ...]
+    carbon_table: str
+    carbon_column: str
+    spark_formula: str
+    hadoop_field: str
+    sig_ie_tag: str
+    nms_ie_group: str
+    web_columns: tuple[dict[str, str], ...]
+
+
 class LineageEngine:
     """Directed Acyclic Graph (DAG) over the 6-layer big-data pipeline."""
 
@@ -52,6 +66,7 @@ class LineageEngine:
         self.sites: dict[str, SiteMeta] = {}
         self.features: dict[str, FeatureMeta] = {}
         self.carbon_tables: dict[str, CarbonMeta] = {}
+        self.metrics: dict[str, MetricMeta] = {}
         self.table_to_feature: dict[str, str] = {}
         self.table_meta: dict[str, dict[str, Any]] = {}
         self.layer_owners: dict[str, str] = {}
@@ -135,6 +150,60 @@ class LineageEngine:
                     owner_team=meta.owner_team,
                 )
                 self.graph.add_edge(meta.id, tname)
+
+        for m in self.raw.get("metrics", []):
+            mmeta = MetricMeta(
+                id=m["id"],
+                name=m["name"],
+                aliases=tuple(m.get("aliases", [])),
+                carbon_table=m["carbon_table"],
+                carbon_column=m["carbon_column"],
+                spark_formula=m["spark_formula"],
+                hadoop_field=m["hadoop_field"],
+                sig_ie_tag=m["sig_ie_tag"],
+                nms_ie_group=m["nms_ie_group"],
+                web_columns=tuple(m.get("web_columns", [])),
+            )
+            self.metrics[mmeta.id] = mmeta
+
+    def resolve_metric(self, text: str) -> MetricMeta | None:
+        """Match natural language mention to a MetricMeta via column-level lineage."""
+        lowered = text.lower()
+        candidates: list[tuple[int, MetricMeta]] = []
+        for m in self.metrics.values():
+            tokens = [m.id, m.name, m.carbon_column, m.hadoop_field, m.sig_ie_tag, *m.aliases]
+            for tok in tokens:
+                if tok.lower() in lowered:
+                    candidates.append((len(tok), m))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        return candidates[0][1]
+
+    def get_metric_siblings(self, metric_id: str, exclude_feature_id: str | None = None) -> list[dict[str, str]]:
+        """Return all web (feature, table, column) consumers sharing the exact same upstream metric column."""
+        m = self.metrics.get(metric_id)
+        if not m:
+            return []
+        return [
+            wc for wc in m.web_columns if exclude_feature_id is None or wc["feature_id"] != exclude_feature_id
+        ]
+
+    def get_metrics_for_table(self, table_name: str) -> list[MetricMeta]:
+        return [
+            m for m in self.metrics.values() if any(wc["table"] == table_name for wc in m.web_columns)
+        ]
+
+    def get_metric_impact(self, metric_id: str) -> dict[str, list[str]]:
+        """Compute exact column-level blast radius (only features/tables using this metric!)."""
+        m = self.metrics.get(metric_id)
+        if not m:
+            return {"features": [], "tables": [], "metrics": []}
+        return {
+            "features": sorted({wc["feature_id"] for wc in m.web_columns}),
+            "tables": sorted({wc["table"] for wc in m.web_columns}),
+            "metrics": [m.id],
+        }
 
     def resolve_feature_or_table(
         self, text: str, granularity_hint: str | None = None

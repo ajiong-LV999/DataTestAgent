@@ -213,5 +213,65 @@
       "3. 恢复后手动补跑缺失的汇总作业并核验 Web 表行数。"
     ],
     "owner_team": "Feature-各业务特性研发团队"
+  },
+  {
+    "case_id": "SOP-L1-003",
+    "layer": "L1_NMS",
+    "fault_type": "NMS_METRIC_IE_MISSING",
+    "title": "网管侧 .SIG 原始数据缺失支撑特定指标的字段（静默指标空值）",
+    "symptoms": [
+      "table row_count normal but specific metric column null_rate = 100%",
+      "all spark jobs and containers succeeded",
+      "SIG binary payload missing IE tag",
+      "网管侧指标采集模板开关关闭导致原始字段未上报"
+    ],
+    "error_keywords": ["NMS_METRIC_IE_MISSING", "IE_TAG_MISSING", "0x2004", "指标字段缺失", "静默空值", "采集开关关闭"],
+    "root_cause_pattern": "整条数据链路服务与作业均运行正常且表总行数正常，但抽样解码 .SIG 二进制载荷发现缺失支撑该指标计算的原始 IE/TLV 字段，追溯网管侧确认对应指标采集分组（IE Group）未开启或网元未上报。",
+    "remediation_steps": [
+      "1. 在网管北向性能采集模板中核查对应 IE 分组开关（如 `NMS_IE_GROUP_QOE` / TLV `0x2004`）是否被变更关闭。",
+      "2. 确认网元侧软件版本是否支持该信令字段上报，恢复采集模板并重新下发至各站点。",
+      "3. 待新批次 .SIG 文件抽样验证包含目标 IE 标签后，告知下游观察指标恢复（缺失时段源头无数据无法补算，需在报表标注口径说明）。"
+    ],
+    "owner_team": "NMS-网管运维团队"
+  },
+  {
+    "case_id": "SOP-L5-003",
+    "layer": "L5_SPARK_CARBON",
+    "fault_type": "SPARK_METRIC_FORMULA_BUG",
+    "title": "Spark PA 汇聚指标计算公式缺陷导致 CarbonData 目标列静默空值",
+    "symptoms": [
+      "Spark job SUCCESS and total row count normal",
+      "Hadoop upstream raw field non-null rate normal",
+      "CarbonData metric column null_rate = 100%",
+      "only features consuming this metric column failed while other features on same Carbon table healthy"
+    ],
+    "error_keywords": ["SPARK_METRIC_FORMULA_BUG", "FORMULA_NULL_OUTPUT", "指标公式", "除零", "列空值率100%"],
+    "root_cause_pattern": "上游 Hadoop 原始支撑字段数据完整（非空率>99%），但 Spark PA 汇聚作业在执行该指标公式计算时存在逻辑缺陷（如字段映射错位、除零未保护或版本发布回退），导致作业虽显示 SUCCESS 但写入 CarbonData 的目标列全为 NULL，波及所有依赖该指标列的特性。",
+    "remediation_steps": [
+      "1. 对比 Spark PA 汇聚作业最近一次发布记录与指标公式实现（如 `calc_avg_rtt_ms`），定位导致 NULL 产出的表达式缺陷。",
+      "2. 修复 SQL/UDF 公式并在预发环境使用同批 Hadoop 分区数据做列级非空率回归校验。",
+      "3. 上线修复版本后，仅针对异常时段重跑对应 Spark PA 任务并级联刷新依赖该列的特性表（无需重采底层数据）。"
+    ],
+    "owner_team": "BigData-Spark计算团队"
+  },
+  {
+    "case_id": "SOP-L3-002",
+    "layer": "L3_COLLECTOR",
+    "fault_type": "COLLECTOR_BACKLOG_LAG",
+    "title": "数据采集服务容器消费积压延迟（进程存活但处理严重滞后）",
+    "symptoms": [
+      "collector container RUNNING but backlog_files > 10",
+      "lag_seconds > 1800",
+      "raw .SIG files intact on landing server but downstream severely dropped",
+      "采集器积压延迟导致数据未正常流入"
+    ],
+    "error_keywords": ["COLLECTOR_BACKLOG_LAG", "BACKLOG_HIGH", "消费积压", "采集延迟", "lag_seconds"],
+    "root_cause_pattern": "采集服务器原始 .SIG 文件已正常落地且采集容器处于 RUNNING 状态，但因并发拉取线程池阻塞、下游解析队列反压或单机 IO 瓶颈，导致大量 .SIG 文件滞留在落地目录未能按时采集流入。",
+    "remediation_steps": [
+      "1. 检查 `sig-collector-svc` 线程池堆栈、待采文件队列深度（`backlog_files`）与采集延迟指标（`lag_seconds`）。",
+      "2. 临时水平扩容采集容器副本数或调大并发 worker 线程，加速消化积压的 .SIG 文件。",
+      "3. 待积压清零且 Hadoop 入库补齐后，触发延迟时段的 Spark PA 与顶层特性补算。"
+    ],
+    "owner_team": "DataPlatform-采集服务团队"
   }
 ]

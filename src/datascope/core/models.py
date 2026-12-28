@@ -45,11 +45,13 @@ class QueryIntent(BaseModel):
     target_feature_id: str | None = None
     target_feature_name: str | None = None
     target_table: str | None = None
+    target_metric_id: str | None = None
+    target_metric_name: str | None = None
     site_id: str | None = None
     target_date: str | None = None  # YYYY-MM-DD
     target_hour: str | None = None  # YYYY-MM-DD HH:00
     granularity: Literal["hour", "day"] = "hour"
-    symptom_hint: str = "anomaly"  # outage / drop / delay / site_missing / anomaly
+    symptom_hint: str = "anomaly"  # outage / drop / delay / site_missing / metric_null / anomaly
     needs_clarification: bool = False
     clarification_question: str | None = None
 
@@ -90,6 +92,7 @@ class ImpactScope(BaseModel):
     is_public_component_issue: bool = False
     affected_features: list[str] = Field(default_factory=list)
     affected_tables: list[str] = Field(default_factory=list)
+    affected_metrics: list[str] = Field(default_factory=list)
     affected_sites: list[str] = Field(default_factory=list)
     healthy_sibling_features: list[str] = Field(default_factory=list)
 
@@ -231,6 +234,7 @@ class PatrolTableCheck(BaseModel):
     active_sites: int
     expected_sites: int
     missing_sites: list[str] = Field(default_factory=list)
+    anomalous_metrics: list[str] = Field(default_factory=list)
     status: Literal["healthy", "anomaly"]
     anomaly_reasons: list[str] = Field(default_factory=list)
 
@@ -241,6 +245,7 @@ class PatrolCluster(BaseModel):
     common_ancestor_layer: str
     tables: list[str]
     features: list[str]
+    target_metric_id: str | None = None
     missing_sites: list[str] = Field(default_factory=list)
     rca_report: RootCauseReport | None = None
 

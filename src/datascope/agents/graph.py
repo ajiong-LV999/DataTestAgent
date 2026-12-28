@@ -171,7 +171,15 @@ class DataTroubleshootingOrchestrator:
         cur_hour = clock["current_hour"]
 
         granularity = "day" if ("天表" in query or "_day" in query.lower()) else "hour"
+        metric_meta = self.lineage.resolve_metric(query)
         feat, table = self.lineage.resolve_feature_or_table(query, granularity_hint=granularity)
+
+        # If a metric is mentioned without an explicit feature/table, resolve from metric lineage
+        if metric_meta is not None and feat is None and metric_meta.web_columns:
+            wc0 = metric_meta.web_columns[0]
+            feat = self.lineage.features[wc0["feature_id"]]
+            table = wc0["table"]
+            granularity = self.lineage.table_meta[table]["granularity"]
 
         # If feature only has day tables (like F4_COVERAGE), adjust granularity
         if table and table in self.lineage.table_meta:
@@ -228,12 +236,18 @@ class DataTroubleshootingOrchestrator:
                 ),
             )
 
-        symptom = "outage" if any(k in query for k in ("断", "没", "空", "缺失", "0")) else "anomaly"
+        symptom = (
+            "metric_null"
+            if metric_meta is not None
+            else ("outage" if any(k in query for k in ("断", "没", "空", "缺失", "0")) else "anomaly")
+        )
         return QueryIntent(
             raw_query=query,
             target_feature_id=feat.id,
             target_feature_name=feat.name,
             target_table=table,
+            target_metric_id=metric_meta.id if metric_meta else None,
+            target_metric_name=metric_meta.name if metric_meta else None,
             site_id=site_id,
             target_date=target_date,
             target_hour=target_hour,
@@ -271,12 +285,20 @@ class DataTroubleshootingOrchestrator:
             siblings = self.lineage.get_sibling_features(feat.id)
             partition_key = intent.target_date if intent.granularity == "day" else intent.target_hour
 
-            strategy = "site_fast_path" if intent.site_id else "sibling_correlation"
+            if intent.target_metric_id:
+                strategy = "metric_lineage_drilldown"
+            elif intent.site_id:
+                strategy = "site_fast_path"
+            else:
+                strategy = "sibling_correlation"
+
             updates.update(
                 {
                     "target_feature_id": feat.id,
                     "target_feature_name": feat.name,
                     "target_table": intent.target_table,
+                    "target_metric_id": intent.target_metric_id,
+                    "target_metric_name": intent.target_metric_name,
                     "partition_key": partition_key,
                     "hour_key": intent.target_hour,
                     "date_key": intent.target_date,
@@ -287,11 +309,12 @@ class DataTroubleshootingOrchestrator:
                     "next_agent": "l6_feature_agent",
                 }
             )
+            metric_note = f", 目标指标={intent.target_metric_id}" if intent.target_metric_id else ""
             tracer.record(
                 "supervisor_triage",
                 "decision",
                 (
-                    f"血缘定位完成: 特性={feat.id}({feat.name}), 表={intent.target_table}, "
+                    f"血缘定位完成: 特性={feat.id}({feat.name}), 表={intent.target_table}{metric_note}, "
                     f"上游Carbon={list(feat.upstream_carbon)}, 兄弟特性={[s['feature_id'] for s in siblings]} | "
                     f"选定策略={strategy} -> 派发 L6 特性专家"
                 ),
@@ -433,23 +456,32 @@ class DataTroubleshootingOrchestrator:
                     updates["next_agent"] = "l13_collection_agent"
                     return updates
 
-            if l4_stat == "anomaly" and l4_hint in ("UPSTREAM_NO_INPUT", "UPSTREAM_EMPTY_FILE"):
+            if l4_stat == "anomaly" and l4_hint in (
+                "UPSTREAM_NO_INPUT",
+                "UPSTREAM_EMPTY_FILE",
+                "UPSTREAM_FIELD_NULL",
+            ):
                 if LayerId.L2_RAW_SIG.value not in checked:
                     tracer.record(
                         "supervisor_triage",
                         "decision",
-                        f"L4 无有效输入 ({l4_hint})，继续向下游源头探查 L2/L3/L1",
+                        f"L4 无有效输入/字段为空 ({l4_hint})，继续向下游源头探查 L2/L3/L1",
                     )
                     updates["next_agent"] = "l13_collection_agent"
                     return updates
 
-        # 6. Default transition from L6 anomaly -> Binary search at L4/L5
+        # 6. Default transition from L6 anomaly -> Binary search / Metric drilldown at L4/L5
         if LayerId.L5_SPARK_CARBON.value not in checked:
-            updates["strategy"] = "binary_search"
+            if not state.get("target_metric_id"):
+                updates["strategy"] = "binary_search"
             tracer.record(
                 "supervisor_triage",
                 "decision",
-                "兄弟特性同步异常或需排查公共层，启动二分定界 -> 派发 L4/L5 计算存储专家",
+                (
+                    f"启动指标级字段血缘下钻 ({state['target_metric_id']}) -> 派发 L4/L5 计算存储专家"
+                    if state.get("target_metric_id")
+                    else "兄弟特性同步异常或需排查公共层，启动二分定界 -> 派发 L4/L5 计算存储专家"
+                ),
             )
             updates["next_agent"] = "l45_compute_agent"
             return updates
@@ -482,8 +514,63 @@ class DataTroubleshootingOrchestrator:
         partition_key = state["partition_key"]
         site_id = state.get("site_id")
         feature_id = state["target_feature_id"]
+        target_metric_id = state.get("target_metric_id")
 
-        # 1. Check primary target Web table
+        # Branch A: Column / Metric-level diagnosis (e.g. silent null metric with healthy row_count)
+        if target_metric_id:
+            m_meta = self.lineage.metrics[target_metric_id]
+            m_res = toolkit.check_web_metric_health(table_name, target_metric_id, partition_key)
+            evidence.append(m_res.evidence.model_dump())
+            tracer.record("l6_feature_agent", "tool_call", m_res.evidence.summary, latency_ms=m_res.latency_ms)
+
+            if m_res.evidence.status == "normal":
+                layer_status[LayerId.L6_FEATURE_SERVING.value] = "normal"
+                return {
+                    "evidence": evidence,
+                    "layers_checked": layers_checked,
+                    "layer_status": layer_status,
+                }
+
+            layer_status[LayerId.L6_FEATURE_SERVING.value] = "anomaly"
+            # Metric-aware Sibling Correlation: only inspect sibling features consuming the EXACT same Carbon column!
+            metric_sibs = self.lineage.get_metric_siblings(target_metric_id, exclude_feature_id=feature_id)
+            anomalous_siblings: list[str] = []
+            healthy_siblings: list[str] = []
+            for msib in metric_sibs:
+                s_res = toolkit.check_web_metric_health(msib["table"], target_metric_id, partition_key)
+                evidence.append(s_res.evidence.model_dump())
+                tracer.record(
+                    "l6_feature_agent",
+                    "tool_call",
+                    f"[同源指标列共因核查] {s_res.evidence.summary}",
+                    latency_ms=s_res.latency_ms,
+                )
+                if s_res.evidence.status == "anomaly":
+                    anomalous_siblings.append(msib["feature_id"])
+                else:
+                    healthy_siblings.append(msib["feature_id"])
+
+            # Check feature container to confirm L6 itself has no errors
+            l6_container_hint = None
+            if not anomalous_siblings:
+                c_res = toolkit.check_feature_container(feature_id, partition_key)
+                evidence.append(c_res.evidence.model_dump())
+                tracer.record("l6_feature_agent", "tool_call", c_res.evidence.summary, latency_ms=c_res.latency_ms)
+                if c_res.evidence.status == "anomaly":
+                    l6_container_hint = c_res.evidence.fault_hint
+
+            return {
+                "evidence": evidence,
+                "layers_checked": layers_checked,
+                "layer_status": layer_status,
+                "sibling_all_healthy": (bool(metric_sibs) and not anomalous_siblings) if metric_sibs else None,
+                "anomalous_siblings": anomalous_siblings,
+                "healthy_siblings": healthy_siblings,
+                "suspect_carbon_table": m_meta.carbon_table,
+                "l6_container_hint": l6_container_hint,
+            }
+
+        # Branch B: Standard Table-level diagnosis
         res = toolkit.check_web_table_health(table_name, partition_key, site_id=site_id)
         evidence.append(res.evidence.model_dump())
         tracer.record("l6_feature_agent", "tool_call", res.evidence.summary, latency_ms=res.latency_ms)
@@ -497,6 +584,26 @@ class DataTroubleshootingOrchestrator:
             }
 
         layer_status[LayerId.L6_FEATURE_SERVING.value] = "anomaly"
+
+        # Auto-detect silent metric anomaly when table total row_count is healthy!
+        anomalous_metrics = res.evidence.metrics.get("anomalous_metrics", [])
+        if res.evidence.metrics.get("row_count", 0) > 0 and res.evidence.metrics.get("drop_ratio", 0.0) < 0.35 and anomalous_metrics:
+            auto_metric_id = anomalous_metrics[0]
+            m_meta = self.lineage.metrics[auto_metric_id]
+            tracer.record(
+                "l6_feature_agent",
+                "decision",
+                f"表总行数正常但检测到静默指标空值 ({auto_metric_id})，自动切换字段级血缘下钻！",
+            )
+            return {
+                "evidence": evidence,
+                "layers_checked": layers_checked,
+                "layer_status": layer_status,
+                "target_metric_id": auto_metric_id,
+                "target_metric_name": m_meta.name,
+                "strategy": "metric_lineage_drilldown",
+                "suspect_carbon_table": m_meta.carbon_table,
+            }
 
         # Auto-detect single missing site when user didn't explicitly mention site_id
         missing_sites = res.evidence.metrics.get("missing_sites", [])
@@ -571,6 +678,43 @@ class DataTroubleshootingOrchestrator:
 
         hour_key = state["hour_key"]
         site_id = state.get("site_id")
+        target_metric_id = state.get("target_metric_id")
+
+        # Branch A: Column / Metric-level probe across L5 Carbon Column -> L4 Hadoop Field
+        if target_metric_id:
+            m_meta = self.lineage.metrics[target_metric_id]
+            if LayerId.L5_SPARK_CARBON.value not in layers_checked:
+                layers_checked.append(LayerId.L5_SPARK_CARBON.value)
+
+            c_res = toolkit.check_carbon_metric_column(target_metric_id, hour_key)
+            evidence.append(c_res.evidence.model_dump())
+            tracer.record("l45_compute_agent", "tool_call", c_res.evidence.summary, latency_ms=c_res.latency_ms)
+            layer_status[LayerId.L5_SPARK_CARBON.value] = c_res.evidence.status
+
+            if c_res.evidence.status == "normal":
+                return {
+                    "evidence": evidence,
+                    "layers_checked": layers_checked,
+                    "layer_status": layer_status,
+                    "suspect_carbon_table": m_meta.carbon_table,
+                }
+
+            if LayerId.L4_PARSER_HADOOP.value not in layers_checked:
+                layers_checked.append(LayerId.L4_PARSER_HADOOP.value)
+
+            h_res = toolkit.check_hadoop_metric_field(target_metric_id, hour_key)
+            evidence.append(h_res.evidence.model_dump())
+            tracer.record("l45_compute_agent", "tool_call", h_res.evidence.summary, latency_ms=h_res.latency_ms)
+            layer_status[LayerId.L4_PARSER_HADOOP.value] = h_res.evidence.status
+
+            return {
+                "evidence": evidence,
+                "layers_checked": layers_checked,
+                "layer_status": layer_status,
+                "suspect_carbon_table": m_meta.carbon_table,
+                "l4_hint": h_res.evidence.fault_hint,
+            }
+
         carbons = list(state.get("upstream_carbons", []))
         suspect_carbon = state.get("suspect_carbon_table")
         if suspect_carbon and suspect_carbon in carbons:
@@ -632,10 +776,38 @@ class DataTroubleshootingOrchestrator:
 
         hour_key = state["hour_key"]
         site_id = state.get("site_id")
+        target_metric_id = state.get("target_metric_id")
         l4_hint = state.get("l4_hint")
         l3_hint = state.get("l3_hint")
         l2_hint = state.get("l2_hint")
         l1_hint = state.get("l1_hint")
+
+        # Branch M: Column / Metric-level silent null -> decode physical .SIG TLV payload & check L1 NMS IE config (prune L3!)
+        if target_metric_id and l4_hint == "UPSTREAM_FIELD_NULL":
+            if LayerId.L2_RAW_SIG.value not in layers_checked:
+                layers_checked.append(LayerId.L2_RAW_SIG.value)
+                sig_res = toolkit.inspect_sig_metric_payload(target_metric_id, hour_key)
+                evidence.append(sig_res.evidence.model_dump())
+                tracer.record("l13_collection_agent", "tool_call", sig_res.evidence.summary, latency_ms=sig_res.latency_ms)
+                layer_status[LayerId.L2_RAW_SIG.value] = sig_res.evidence.status
+                l2_hint = sig_res.evidence.fault_hint
+
+            if LayerId.L1_NMS.value not in layers_checked:
+                layers_checked.append(LayerId.L1_NMS.value)
+                nms_res = toolkit.check_nms_ie_config(target_metric_id, hour_key)
+                evidence.append(nms_res.evidence.model_dump())
+                tracer.record("l13_collection_agent", "tool_call", nms_res.evidence.summary, latency_ms=nms_res.latency_ms)
+                layer_status[LayerId.L1_NMS.value] = nms_res.evidence.status
+                l1_hint = nms_res.evidence.fault_hint
+
+            return {
+                "evidence": evidence,
+                "layers_checked": layers_checked,
+                "layer_status": layer_status,
+                "l3_hint": l3_hint,
+                "l2_hint": l2_hint,
+                "l1_hint": l1_hint,
+            }
 
         # Case A: L4 explicitly failed with parser/HDFS error -> only verify L3 Collector is healthy (prune L1/L2)
         if l4_hint in ("PARSER_BINARY_PROTOCOL_ERROR", "HDFS_WRITE_TIMEOUT"):
@@ -885,14 +1057,22 @@ class DataTroubleshootingOrchestrator:
         sops = [SOPMatch.model_validate(m) for m in state.get("matched_sops", [])]
         cited_ids = [e.evidence_id for e in ev_items]
 
-        # Compute Blast Radius via Lineage DAG
-        impact_raw = self.lineage.get_downstream_impact(root_comp)
+        # Compute Blast Radius via Lineage DAG (Column-Level precision when diagnosing a metric!)
+        target_metric_id = state.get("target_metric_id")
+        if target_metric_id and fault_type in ("NMS_METRIC_IE_MISSING", "SPARK_METRIC_FORMULA_BUG"):
+            impact_raw = self.lineage.get_metric_impact(target_metric_id)
+            affected_metrics = impact_raw.get("metrics", [target_metric_id])
+        else:
+            impact_raw = self.lineage.get_downstream_impact(root_comp)
+            affected_metrics = [target_metric_id] if target_metric_id else []
+
         is_public = root_layer != LayerId.L6_FEATURE_SERVING
         affected_sites = [state["site_id"]] if state.get("site_id") else []
         impact_scope = ImpactScope(
             is_public_component_issue=is_public,
             affected_features=impact_raw["features"],
             affected_tables=impact_raw["tables"],
+            affected_metrics=affected_metrics,
             affected_sites=affected_sites,
             healthy_sibling_features=list(state.get("healthy_siblings", [])),
         )

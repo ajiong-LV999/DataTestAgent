@@ -17,7 +17,7 @@ def test_fastapi_endpoints_and_sse_streaming() -> None:
 
         # Status & Lineage & Scenarios
         assert client.get("/api/status").status_code == 200
-        assert len(client.get("/api/scenarios").json()) == 12
+        assert len(client.get("/api/scenarios").json()) == 15
         lineage = client.get("/api/lineage").json()
         assert len(lineage["nodes"]) > 10
 

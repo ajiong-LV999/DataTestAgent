@@ -48,7 +48,7 @@
 
 ---
 
-## 3. 11 类混沌故障场景清单
+## 3. 14 类混沌故障场景清单（覆盖表级断流 + 字段级静默数据损坏 + 积压延迟 + 复合故障）
 
 | 场景 ID | 故障层级 | 根因组件 | 故障类型 | 考察要点 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -63,3 +63,6 @@
 | `SC09_CARBON_LOCK` | L5 | `cd_pa_kpi_agg` | `CARBON_LOCK_TIMEOUT` | 识别共享表写锁冲突并匹配 SOP |
 | `SC10_FEATURE_SQL_BUG` | L6 | `F1_TRAFFIC` | `FEATURE_SQL_SCHEMA_ERROR` | 兄弟表正常直接 1 跳锁定 L6 |
 | `SC11_COMPOUND_FAULT` | L5+L6 | `cd_pa_kpi_agg` + `F4_COVERAGE` | 复合故障 | 巡检精准拆分 2 起独立根因 |
+| `SC12_NMS_METRIC_IE_MISSING` | L1 | `nms_gateway` | `NMS_METRIC_IE_MISSING` | **静默指标空值**：全链路绿灯，解码物理 `.SIG` 确认缺失 IE `0x2004`，溯源网管模板关闭 |
+| `SC13_SPARK_FORMULA_BUG` | L5 | `cd_pa_flow_agg` | `SPARK_METRIC_FORMULA_BUG` | **Spark 公式缺陷**：Hadoop `ie_rtt_ms` 正常 → Carbon `rtt_ms` 全空，精准定界仅波及 F2/F5（排除同表 F1） |
+| `SC14_COLLECTOR_BACKLOG_LAG` | L3 | `collector_container` | `COLLECTOR_BACKLOG_LAG` | **采集器积压延迟**：容器 RUNNING 未崩，但 24 文件积压/延迟 4200s 致下游骤降 |

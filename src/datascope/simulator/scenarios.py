@@ -16,6 +16,7 @@ class FaultScenarioSpec:
     sample_query: str
     expected_affected_features: tuple[str, ...]
     expected_site: str | None = None
+    expected_metric: str | None = None
     is_compound: bool = False
 
 
@@ -142,5 +143,37 @@ FAULT_SCENARIOS: dict[str, FaultScenarioSpec] = {
         sample_query="站点覆盖评估 dm_coverage_day 今天数据断了，帮我排查",
         expected_affected_features=("F2_QOE", "F3_ALARM", "F4_COVERAGE"),
         is_compound=True,
+    ),
+    "SC12_NMS_METRIC_IE_MISSING": FaultScenarioSpec(
+        id="SC12_NMS_METRIC_IE_MISSING",
+        name="L1 网管.SIG源头缺失支撑指标字段（静默空值）",
+        layer="L1_NMS",
+        component="nms_gateway",
+        fault_type="NMS_METRIC_IE_MISSING",
+        description="全链路作业成功且表总行数正常，但网管侧关闭了 QoE IE(0x2004) 上报开关，导致 .SIG 载荷缺字段、仅 F2 视频卡顿率全空。",
+        sample_query="用户体验QoE表 dm_qoe_hour 的视频卡顿率 video_stall_rate 今天14点没数据了（全是空值），请帮我排查",
+        expected_affected_features=("F2_QOE",),
+        expected_metric="video_stall_rate",
+    ),
+    "SC13_SPARK_FORMULA_BUG": FaultScenarioSpec(
+        id="SC13_SPARK_FORMULA_BUG",
+        name="L5 Spark PA 指标计算公式缺陷（静默空值）",
+        layer="L5_SPARK_CARBON",
+        component="cd_pa_flow_agg",
+        fault_type="SPARK_METRIC_FORMULA_BUG",
+        description="Hadoop 原始 ie_rtt_ms 正常且 Spark 作业状态为 SUCCESS，但 calc_avg_rtt_ms 公式除零/映射缺陷导致 cd_pa_flow_agg.rtt_ms 全空，波及 F2/F5（同表 F1 正常）。",
+        sample_query="用户体验QoE今天14点的平均时延 avg_rtt_ms 指标全是空的，但表里总条数是正常的，请排查",
+        expected_affected_features=("F2_QOE", "F5_CDR"),
+        expected_metric="avg_rtt_ms",
+    ),
+    "SC14_COLLECTOR_BACKLOG_LAG": FaultScenarioSpec(
+        id="SC14_COLLECTOR_BACKLOG_LAG",
+        name="L3 采集服务容器积压延迟（进程存活但严重滞后）",
+        layer="L3_COLLECTOR",
+        component="collector_container",
+        fault_type="COLLECTOR_BACKLOG_LAG",
+        description="原始 .SIG 完整且采集容器 RUNNING 未崩溃，但线程池阻塞导致 24 个文件积压、延迟 4200 秒，下游全特性条数骤降。",
+        sample_query="流量分析今天14点数据严重延迟且条数骤降，请帮我排查",
+        expected_affected_features=("F1_TRAFFIC", "F2_QOE", "F3_ALARM", "F4_COVERAGE", "F5_CDR"),
     ),
 }

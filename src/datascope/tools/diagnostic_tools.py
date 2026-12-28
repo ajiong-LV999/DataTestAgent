@@ -169,6 +169,19 @@ class DiagnosticToolkit:
         baseline_std = statistics.stdev(hist_vals) if len(hist_vals) >= 2 else baseline_mean * 0.05
         drop_ratio = max(0.0, (baseline_mean - total_rows) / max(baseline_mean, 1.0))
 
+        # Also detect silent metric-column null anomalies on this table (even when total row_count is healthy!)
+        anomalous_metrics: list[str] = []
+        if not site_id:
+            with self._connect_ro() as conn:
+                mrows = conn.execute(
+                    """
+                    SELECT metric_id, null_rate FROM web_metric_stats
+                    WHERE table_name=? AND partition_key=? AND null_rate >= 0.5
+                    """,
+                    (table_name, partition_key),
+                ).fetchall()
+                anomalous_metrics = [r["metric_id"] for r in mrows]
+
         anomalies: list[str] = []
         if total_rows == 0:
             anomalies.append("数据完全断流(row_count=0)")
@@ -176,6 +189,8 @@ class DiagnosticToolkit:
             anomalies.append(f"数据量骤降 {drop_ratio * 100:.1f}% (当前 {total_rows} vs 基线 {baseline_mean:.0f})")
         if missing_sites:
             anomalies.append(f"缺失站点数据: {', '.join(missing_sites)}")
+        if anomalous_metrics:
+            anomalies.append(f"静默指标列空值异常(null_rate>=50%): {', '.join(anomalous_metrics)}")
 
         status = "anomaly" if anomalies else "normal"
         scope_label = f"站点 {site_id}" if site_id else f"全网({active_sites}/{expected_cnt} 站点有数)"
@@ -202,8 +217,9 @@ class DiagnosticToolkit:
                 "active_sites": active_sites,
                 "expected_sites": expected_cnt,
                 "missing_sites": missing_sites,
+                "anomalous_metrics": anomalous_metrics,
             },
-            raw_snippet=f"SELECT SUM(row_count) FROM {table_name} WHERE partition='{partition_key}' => {total_rows} (missing_sites={missing_sites})",
+            raw_snippet=f"SELECT SUM(row_count) FROM {table_name} WHERE partition='{partition_key}' => {total_rows} (missing_sites={missing_sites}, anomalous_metrics={anomalous_metrics})",
         )
         return ToolResult(
             success=True,
@@ -330,6 +346,10 @@ class DiagnosticToolkit:
             fault_hint = "CARBON_LOCK_TIMEOUT"
             status = "anomaly"
             summary = f"L5 CarbonData 表 {carbon_table} 发生写锁冲突超时 (LOCK_TIMEOUT)，分区写入失败。"
+        elif err_code == "UPSTREAM_LAG":
+            fault_hint = "UPSTREAM_NO_DATA"
+            status = "anomaly"
+            summary = f"L5 CarbonData 表 {carbon_table} 分区 [{hour_key}] 数据量严重骤降 ({total_rows} 行)，Spark 作业输入不足（疑似上游 L3/L4 积压延迟）。"
         elif job_status == "UPSTREAM_EMPTY" or (total_rows == 0 and input_rows == 0):
             fault_hint = "UPSTREAM_NO_DATA"
             status = "anomaly"
@@ -413,6 +433,10 @@ class DiagnosticToolkit:
             fault_hint = "UPSTREAM_EMPTY_FILE"
             status = "anomaly"
             summary = f"L4 解析容器收到空文件输入 (EMPTY_FILE_INPUT)，Hadoop 入库 0 行（需追查 L2 原始 .SIG 文件大小）。"
+        elif "UPSTREAM_LAG" in error_codes:
+            fault_hint = "UPSTREAM_NO_INPUT"
+            status = "anomaly"
+            summary = f"L4 Hadoop 分区 [{hour_key}] 入库量严重偏低 ({hdfs_total} 行，状态 PARTIAL_DELAY)，上游采集输入存在严重延迟/积压。"
         elif hdfs_total == 0:
             fault_hint = "UPSTREAM_NO_INPUT"
             status = "anomaly"
@@ -470,6 +494,8 @@ class DiagnosticToolkit:
         container_status = run["container_status"] if run else "UNKNOWN"
         files_expected = int(run["files_expected"]) if run else len(self.lineage.sites)
         files_collected = int(run["files_collected"]) if run else 0
+        backlog_files = int(run["backlog_files"]) if run and "backlog_files" in run.keys() else 0
+        lag_seconds = int(run["lag_seconds"]) if run else 0
         restart_count = int(run["restart_count"]) if run else 0
         error_code = run["error_code"] if run else ""
 
@@ -480,6 +506,13 @@ class DiagnosticToolkit:
             summary = (
                 f"L3 采集服务容器 sig-collector-svc 异常 ({container_status}, error={error_code}, "
                 f"重启 {restart_count} 次)，本时段采集 {files_collected}/{files_expected} 个 .SIG 文件。"
+            )
+        elif error_code == "COLLECTOR_BACKLOG_LAG" or backlog_files >= 5 or (lag_seconds >= 600 and files_collected > 0 and files_collected < files_expected):
+            fault_hint = "COLLECTOR_BACKLOG_LAG"
+            status = "anomaly"
+            summary = (
+                f"L3 采集服务容器虽为 RUNNING，但消费严重积压 (backlog_files={backlog_files}, "
+                f"lag={lag_seconds}s)，仅采入 {files_collected}/{files_expected} 个 .SIG 文件！"
             )
         elif files_collected < files_expected:
             fault_hint = "UPSTREAM_FILES_INCOMPLETE"
@@ -694,6 +727,284 @@ class DiagnosticToolkit:
         return ToolResult(
             success=True,
             tool_name="check_nms_status",
+            evidence=ev,
+            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+        )
+
+    # ------------------------------------------------------------------
+    # Column / Metric-Level Diagnostic Tools (L6 -> L5 -> L4 -> L2 -> L1)
+    # ------------------------------------------------------------------
+    def check_web_metric_health(
+        self, table_name: str, metric_id: str, partition_key: str
+    ) -> ToolResult:
+        self._consume_budget()
+        t0 = time.perf_counter()
+        with self._connect_ro() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM web_metric_stats
+                WHERE table_name=? AND metric_id=? AND partition_key=?
+                """,
+                (table_name, metric_id, partition_key),
+            ).fetchone()
+
+        total_rows = int(row["total_rows"]) if row else 0
+        null_rate = float(row["null_rate"]) if row else 1.0
+        avg_val = float(row["avg_value"]) if row else 0.0
+
+        is_anom = total_rows == 0 or null_rate >= 0.5
+        status = "anomaly" if is_anom else "normal"
+        summary = (
+            f"L6 Web指标 {table_name}.{metric_id} [{partition_key}] 异常: 总行数={total_rows}（正常）但该指标空值率={null_rate * 100:.1f}%！"
+            if (is_anom and total_rows > 0)
+            else (
+                f"L6 Web指标 {table_name}.{metric_id} [{partition_key}] 断流 (rows=0, null_rate=100%)。"
+                if is_anom
+                else f"L6 Web指标 {table_name}.{metric_id} [{partition_key}] 健康 (rows={total_rows}, null_rate={null_rate * 100:.2f}%, avg={avg_val})。"
+            )
+        )
+        ev = EvidenceItem(
+            evidence_id=self._next_evidence_id(),
+            layer=LayerId.L6_FEATURE_SERVING,
+            component=f"{table_name}.{metric_id}",
+            tool_name="check_web_metric_health",
+            status=status,
+            summary=summary,
+            fault_hint="METRIC_SILENT_NULL" if (is_anom and total_rows > 0) else None,
+            metrics={
+                "table_name": table_name,
+                "metric_id": metric_id,
+                "partition_key": partition_key,
+                "total_rows": total_rows,
+                "null_rate": null_rate,
+                "avg_value": avg_val,
+            },
+            raw_snippet=f"SELECT COUNT(*), AVG(CASE WHEN {metric_id} IS NULL THEN 1 ELSE 0 END) FROM {table_name} => rows={total_rows}, null_rate={null_rate}",
+        )
+        return ToolResult(
+            success=True,
+            tool_name="check_web_metric_health",
+            evidence=ev,
+            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+        )
+
+    def check_carbon_metric_column(self, metric_id: str, hour_key: str) -> ToolResult:
+        self._consume_budget()
+        t0 = time.perf_counter()
+        m = self.lineage.metrics[metric_id]
+        with self._connect_ro() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM carbon_column_stats
+                WHERE carbon_table=? AND carbon_column=? AND hour_key=?
+                """,
+                (m.carbon_table, m.carbon_column, hour_key),
+            ).fetchone()
+
+        total_rows = int(row["total_rows"]) if row else 0
+        null_rate = float(row["null_rate"]) if row else 1.0
+        f_status = row["formula_status"] if row else "MISSING"
+        f_ver = row["formula_version"] if row else ""
+        err_detail = row["error_detail"] if row else ""
+
+        fault_hint = None
+        if f_status == "FORMULA_NULL_OUTPUT":
+            fault_hint = "SPARK_METRIC_FORMULA_BUG"
+            status = "anomaly"
+            summary = (
+                f"L5 CarbonData 列 {m.carbon_table}.{m.carbon_column} [{hour_key}] 空值率={null_rate * 100:.1f}% "
+                f"（Spark作业成功且总行数={total_rows}正常），公式 {m.spark_formula}({f_ver}) 触发 FORMULA_NULL_OUTPUT！"
+            )
+        elif null_rate >= 0.5:
+            fault_hint = "UPSTREAM_FIELD_NULL"
+            status = "anomaly"
+            summary = (
+                f"L5 CarbonData 列 {m.carbon_table}.{m.carbon_column} [{hour_key}] 空值率={null_rate * 100:.1f}%，"
+                f"公式状态={f_status}（疑似上游 L4 Hadoop 原始字段为空）。"
+            )
+        else:
+            status = "normal"
+            summary = f"L5 CarbonData 列 {m.carbon_table}.{m.carbon_column} [{hour_key}] 健康 (rows={total_rows}, null_rate={null_rate * 100:.2f}%)。"
+
+        ev = EvidenceItem(
+            evidence_id=self._next_evidence_id(),
+            layer=LayerId.L5_SPARK_CARBON,
+            component=m.carbon_table,
+            tool_name="check_carbon_metric_column",
+            status=status,
+            summary=summary,
+            fault_hint=fault_hint,
+            metrics={
+                "carbon_table": m.carbon_table,
+                "carbon_column": m.carbon_column,
+                "formula_name": m.spark_formula,
+                "formula_version": f_ver,
+                "formula_status": f_status,
+                "total_rows": total_rows,
+                "null_rate": null_rate,
+            },
+            raw_snippet=err_detail or f"column={m.carbon_table}.{m.carbon_column}, null_rate={null_rate}, formula={m.spark_formula}({f_ver})",
+        )
+        return ToolResult(
+            success=True,
+            tool_name="check_carbon_metric_column",
+            evidence=ev,
+            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+        )
+
+    def check_hadoop_metric_field(self, metric_id: str, hour_key: str) -> ToolResult:
+        self._consume_budget()
+        t0 = time.perf_counter()
+        m = self.lineage.metrics[metric_id]
+        with self._connect_ro() as conn:
+            row = conn.execute(
+                "SELECT * FROM hadoop_field_stats WHERE hadoop_field=? AND hour_key=?",
+                (m.hadoop_field, hour_key),
+            ).fetchone()
+
+        total_rows = int(row["total_rows"]) if row else 0
+        null_rate = float(row["null_rate"]) if row else 1.0
+        is_anom = total_rows == 0 or null_rate >= 0.5
+        status = "anomaly" if is_anom else "normal"
+        fault_hint = "UPSTREAM_FIELD_NULL" if is_anom else None
+
+        summary = (
+            f"L4 Hadoop 明细字段 {m.hadoop_field} [{hour_key}] 异常: 总行数={total_rows} 正常，但该字段空值率={null_rate * 100:.1f}%（需抽样解码 L2 .SIG 原始载荷检查 IE {m.sig_ie_tag}）。"
+            if is_anom
+            else f"L4 Hadoop 明细字段 {m.hadoop_field} [{hour_key}] 健康完整 (rows={total_rows}, 非空率={(1 - null_rate) * 100:.2f}%)。"
+        )
+        ev = EvidenceItem(
+            evidence_id=self._next_evidence_id(),
+            layer=LayerId.L4_PARSER_HADOOP,
+            component="parser_hdfs_container",
+            tool_name="check_hadoop_metric_field",
+            status=status,
+            summary=summary,
+            fault_hint=fault_hint,
+            metrics={
+                "hadoop_field": m.hadoop_field,
+                "total_rows": total_rows,
+                "null_rate": null_rate,
+            },
+            raw_snippet=f"hadoop_field={m.hadoop_field}, total_rows={total_rows}, null_rate={null_rate}",
+        )
+        return ToolResult(
+            success=True,
+            tool_name="check_hadoop_metric_field",
+            evidence=ev,
+            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+        )
+
+    def inspect_sig_metric_payload(self, metric_id: str, hour_key: str) -> ToolResult:
+        """Physically sample & decode .SIG binary payload on disk to verify required TLV/IE tag presence."""
+        self._consume_budget()
+        t0 = time.perf_counter()
+        m = self.lineage.metrics[metric_id]
+        dt_ts = datetime.strptime(hour_key, "%Y-%m-%d %H:%M").strftime("%Y%m%d%H%M%S")
+
+        sampled_files = 0
+        tag_present_count = 0
+        sample_name = ""
+        observed_ies: list[str] = []
+
+        if self.settings.sig_dir.exists():
+            for path in sorted(self.settings.sig_dir.glob("*.SIG")):
+                if dt_ts not in path.name:
+                    continue
+                sampled_files += 1
+                if not sample_name:
+                    sample_name = path.name
+                raw = path.read_bytes()
+                ie_match = re.search(rb"IE=([0-9a-zA-Z,xX]+);", raw)
+                if ie_match:
+                    tags = ie_match.group(1).decode("ascii", errors="ignore").split(",")
+                    if not observed_ies:
+                        observed_ies = tags
+                    if m.sig_ie_tag in tags:
+                        tag_present_count += 1
+
+        missing_tag = sampled_files > 0 and tag_present_count == 0
+        status = "anomaly" if (sampled_files == 0 or missing_tag) else "normal"
+        fault_hint = "SIG_IE_TAG_MISSING" if missing_tag else ("SIG_FILE_MISSING" if sampled_files == 0 else None)
+
+        summary = (
+            f"L2 物理 .SIG 载荷抽样解码 ({sampled_files} 个文件, 示例 {sample_name}): 文件完整非空，"
+            f"但载荷中缺失支撑指标 {metric_id} 所需的 IE 标签 {m.sig_ie_tag}（实测包含 IE={observed_ies}）！"
+            if missing_tag
+            else f"L2 物理 .SIG 载荷抽样解码 ({sampled_files} 个文件): 目标 IE 标签 {m.sig_ie_tag} 完整存在 ({tag_present_count}/{sampled_files})。"
+        )
+        ev = EvidenceItem(
+            evidence_id=self._next_evidence_id(),
+            layer=LayerId.L2_RAW_SIG,
+            component="raw_sig_landing",
+            tool_name="inspect_sig_metric_payload",
+            status=status,
+            summary=summary,
+            fault_hint=fault_hint,
+            metrics={
+                "metric_id": metric_id,
+                "required_ie_tag": m.sig_ie_tag,
+                "sampled_files": sampled_files,
+                "tag_present_count": tag_present_count,
+                "observed_ies": observed_ies,
+                "sample_file": sample_name,
+            },
+            raw_snippet=f"sample={sample_name}, required_ie={m.sig_ie_tag}, observed_ies={observed_ies}",
+        )
+        return ToolResult(
+            success=True,
+            tool_name="inspect_sig_metric_payload",
+            evidence=ev,
+            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+        )
+
+    def check_nms_ie_config(self, metric_id: str, hour_key: str) -> ToolResult:
+        """Check L1 NMS southbound IE reporting template & switch configuration for a metric."""
+        self._consume_budget()
+        t0 = time.perf_counter()
+        m = self.lineage.metrics[metric_id]
+        with self._connect_ro() as conn:
+            row = conn.execute(
+                "SELECT * FROM nms_ie_config WHERE ie_tag=? AND hour_key=?",
+                (m.sig_ie_tag, hour_key),
+            ).fetchone()
+
+        enabled = bool(row["enabled"]) if row else False
+        reported_ratio = float(row["reported_ratio"]) if row else 0.0
+        cfg_status = row["status"] if row else "MISSING"
+        logs = self._read_service_logs("nms_gateway", hour_key)
+        warn_logs = [lg for lg in logs if lg.get("error_code") == "NMS_METRIC_IE_MISSING"]
+
+        is_anom = (not enabled) or reported_ratio < 0.5
+        status = "anomaly" if is_anom else "normal"
+        fault_hint = "NMS_METRIC_IE_MISSING" if is_anom else None
+
+        summary = (
+            f"L1 网管侧指标采集模板异常: {m.nms_ie_group} (IE {m.sig_ie_tag}) 开关状态=关闭(enabled=0, "
+            f"reported_ratio={reported_ratio * 100:.1f}%, status={cfg_status})，导致源头 .SIG 未上报该字段！"
+            if is_anom
+            else f"L1 网管侧指标采集模板 {m.nms_ie_group} (IE {m.sig_ie_tag}) 已开启且上报率 {reported_ratio * 100:.1f}%。"
+        )
+        ev = EvidenceItem(
+            evidence_id=self._next_evidence_id(),
+            layer=LayerId.L1_NMS,
+            component="nms_gateway",
+            tool_name="check_nms_ie_config",
+            status=status,
+            summary=summary,
+            fault_hint=fault_hint,
+            metrics={
+                "ie_group": m.nms_ie_group,
+                "ie_tag": m.sig_ie_tag,
+                "enabled": enabled,
+                "reported_ratio": reported_ratio,
+                "status": cfg_status,
+            },
+            raw_snippet=warn_logs[0]["message"] if warn_logs else f"ie_group={m.nms_ie_group}, enabled={enabled}, ratio={reported_ratio}",
+        )
+        return ToolResult(
+            success=True,
+            tool_name="check_nms_ie_config",
             evidence=ev,
             latency_ms=round((time.perf_counter() - t0) * 1000, 2),
         )

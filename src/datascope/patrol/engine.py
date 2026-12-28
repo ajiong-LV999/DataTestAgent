@@ -56,8 +56,9 @@ class DailyPatrolEngine:
         table_checks: list[PatrolTableCheck] = []
         anomalous_tables: list[str] = []
         missing_sites_by_table: dict[str, list[str]] = {}
+        anomalous_metrics_by_table: dict[str, list[str]] = {}
 
-        # Stage 1: Pure deterministic rule + 3-sigma baseline check (ZERO LLM calls)
+        # Stage 1: Pure deterministic rule + 3-sigma baseline + column null_rate check (ZERO LLM calls)
         for feat in self.lineage.features.values():
             for wt in feat.web_tables:
                 tname = wt["name"]
@@ -65,6 +66,7 @@ class DailyPatrolEngine:
                 part_key = target_date if gran == "day" else target_hour
                 res = toolkit.check_web_table_health(tname, part_key)
                 m = res.evidence.metrics
+                anom_metrics = list(m.get("anomalous_metrics", []))
 
                 reasons: list[str] = []
                 if res.evidence.status == "anomaly":
@@ -76,6 +78,9 @@ class DailyPatrolEngine:
                     if m["missing_sites"]:
                         reasons.append(f"缺失站点: {', '.join(m['missing_sites'])}")
                         missing_sites_by_table[tname] = list(m["missing_sites"])
+                    if anom_metrics:
+                        reasons.append(f"静默指标空值: {', '.join(anom_metrics)}")
+                        anomalous_metrics_by_table[tname] = anom_metrics
 
                 table_checks.append(
                     PatrolTableCheck(
@@ -91,6 +96,7 @@ class DailyPatrolEngine:
                         active_sites=int(m["active_sites"]),
                         expected_sites=int(m["expected_sites"]),
                         missing_sites=list(m["missing_sites"]),
+                        anomalous_metrics=anom_metrics,
                         status="anomaly" if res.evidence.status == "anomaly" else "healthy",
                         anomaly_reasons=reasons,
                     )
@@ -122,13 +128,42 @@ class DailyPatrolEngine:
             self.latest_report = report
             return report
 
-        # Stage 2: Lineage LCA Clustering & Alert Convergence
-        raw_clusters = self.lineage.cluster_anomalous_tables(anomalous_tables)
+        # Stage 2: Lineage LCA Clustering & Alert Convergence (Table-Level + Metric-Level!)
+        # Separate pure silent metric-column anomalies from table-level outage/drop anomalies
+        metric_only_tables = {
+            t for t in anomalous_tables
+            if t in anomalous_metrics_by_table
+            and next(c for c in table_checks if c.table_name == t).row_count > 0
+            and next(c for c in table_checks if c.table_name == t).drop_ratio < 0.35
+        }
+        table_level_anomalies = [t for t in anomalous_tables if t not in metric_only_tables]
+
+        raw_clusters = self.lineage.cluster_anomalous_tables(table_level_anomalies)
+
+        # Group silent metric anomalies by shared metric_id (column-level alert convergence!)
+        if metric_only_tables:
+            by_metric: dict[str, list[str]] = {}
+            for t in sorted(metric_only_tables):
+                for mid in anomalous_metrics_by_table[t]:
+                    by_metric.setdefault(mid, []).append(t)
+            for mid, mtables in by_metric.items():
+                mmeta = self.lineage.metrics[mid]
+                raw_clusters.append(
+                    {
+                        "common_ancestor_id": f"{mmeta.carbon_table}.{mmeta.carbon_column}",
+                        "common_ancestor_layer": "L5_SPARK_CARBON",
+                        "features": sorted({self.lineage.table_to_feature[t] for t in mtables}),
+                        "tables": sorted(mtables),
+                        "target_metric_id": mid,
+                    }
+                )
+
         patrol_clusters: list[PatrolCluster] = []
 
         for idx, cl in enumerate(raw_clusters, start=1):
             cluster_id = f"CL-{idx:02d}"
             rep_table = cl["tables"][0]
+            target_metric_id = cl.get("target_metric_id")
             # Check if all tables in this cluster share the same single missing site
             common_missing_sites: list[str] = []
             site_sets = [
@@ -141,7 +176,12 @@ class DailyPatrolEngine:
                 if len(inter) == 1:
                     common_missing_sites = sorted(inter)
 
-            if common_missing_sites:
+            if target_metric_id:
+                auto_query = (
+                    f"[巡检自动排查] {rep_table} 的指标 {target_metric_id} 在 {target_hour} "
+                    f"出现静默空值异常，请沿字段级血缘定位根因"
+                )
+            elif common_missing_sites:
                 auto_query = (
                     f"[巡检自动排查] 站点 {common_missing_sites[0]} 在 {rep_table} "
                     f"({target_hour}) 数据缺失，请定位根因"
@@ -159,6 +199,7 @@ class DailyPatrolEngine:
                     common_ancestor_layer=cl["common_ancestor_layer"],
                     tables=cl["tables"],
                     features=cl["features"],
+                    target_metric_id=target_metric_id,
                     missing_sites=common_missing_sites,
                     rca_report=rca_report,
                 )
